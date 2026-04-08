@@ -13,9 +13,5 @@ dependencies = [
   "lxml>=5.0.0",
 ]
 
-[project.scripts]
-extract-refs = "main:main"
-extract-refs-manifest = "pdf_downloader:main"
-
 [tool.setuptools]
-py-modules = ["main", "config", "paper_core", "paper_resolver", "pdf_downloader"]
+py-modules = ["main", "config", "paper_core", "paper_resolver"]

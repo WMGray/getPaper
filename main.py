@@ -4,8 +4,7 @@
 主流程：
 1. 读取 CLI 输入和 `.env` 配置
 2. 解析论文信息
-3. 生成 manifest
-4. 若可下载则直接下载，否则输出人工处理提示
+3. 若可下载则直接下载，否则输出人工处理提示
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--venue", default="", help="补充会议或期刊，可选")
     parser.add_argument("--env-file", default=".env", help="配置文件路径")
     parser.add_argument("--output-dir", default="", help="覆盖保存目录，可选")
-    parser.add_argument("--manifest", default="", help="覆盖 manifest 路径，可选")
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在文件")
     return parser.parse_args()
 
@@ -81,7 +79,6 @@ def print_manual_message(
 def main() -> int:
     args = config.build_runtime_args(parse_args())
     output_dir = Path(args.output_dir).resolve()
-    manifest_path = Path(args.manifest).resolve()
     value, title = pick_input_value(args)
 
     record = core.Record(
@@ -96,7 +93,6 @@ def main() -> int:
     downloader = core.Downloader(args)
     resolver = resolver_mod.Resolver(args, downloader=downloader)
     row = resolver.resolve(record, output_dir)
-    resolver_mod.write_manifest(manifest_path, [row])
     print(json.dumps(asdict(row), ensure_ascii=False))
 
     success = 0

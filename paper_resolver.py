@@ -1,12 +1,11 @@
 #!/usr/bin/env python
-"""解析单条论文输入并输出 manifest。"""
+"""解析单条论文输入并生成单条下载结果。"""
 
 from __future__ import annotations
 
 import argparse
-import csv
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -628,16 +627,5 @@ class Resolver:
             metadata_source=metadata_source,
             metadata_confidence=metadata_confidence,
         )
-
-
-def write_manifest(path: Path, rows: list[ResolveRow]) -> None:
-    if not rows:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(asdict(rows[0]).keys()))
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(asdict(row))
 
 

@@ -49,9 +49,8 @@ def build_runtime_args(cli_args: argparse.Namespace) -> argparse.Namespace:
     env_path = Path(cli_args.env_file).resolve()
     env_values = load_env_file(env_path)
 
-    # 输出目录和 manifest 允许通过 CLI 临时覆盖。
+    # 输出目录允许通过 CLI 临时覆盖。
     output_dir = cli_args.output_dir or get_config_value(env_values, "EXTRACT_REFS_OUTPUT_DIR", "./data")
-    manifest = cli_args.manifest or get_config_value(env_values, "EXTRACT_REFS_MANIFEST", "./data/resolve_manifest.csv")
 
     return argparse.Namespace(
         url=getattr(cli_args, "url", ""),
@@ -62,7 +61,6 @@ def build_runtime_args(cli_args: argparse.Namespace) -> argparse.Namespace:
         venue=getattr(cli_args, "venue", ""),
         env_file=str(env_path),
         output_dir=output_dir,
-        manifest=manifest,
         email=get_config_value(env_values, "EXTRACT_REFS_EMAIL", ""),
         s2_api_key=get_config_value(env_values, "EXTRACT_REFS_S2_API_KEY", ""),
         openalex_api_key=get_config_value(env_values, "EXTRACT_REFS_OPENALEX_API_KEY", ""),
