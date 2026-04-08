@@ -5,7 +5,7 @@
 1. 调试或回放已有 manifest
 2. 批量二次下载
 
-常规使用仍然推荐走 `python -m extract_refs`。
+常规使用仍然推荐走 `main.py`。
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import argparse
 import csv
 from pathlib import Path
 
-from . import core
+import paper_core as core
 
 
 def parse_args() -> argparse.Namespace:

@@ -33,19 +33,19 @@ pip install -r requirements.txt
 按 URL：
 
 ```bash
-python -m extract_refs --url "https://arxiv.org/abs/1711.07971" --title "Non-local Neural Networks" --year 2018 --venue CVPR
+python main.py --url "https://arxiv.org/abs/1711.07971" --title "Non-local Neural Networks" --year 2018 --venue CVPR
 ```
 
 按 DOI：
 
 ```bash
-python -m extract_refs --doi "10.1109/CVPR.2018.00813" --title "Non-local Neural Networks" --year 2018 --venue CVPR
+python main.py --doi "10.1109/CVPR.2018.00813" --title "Non-local Neural Networks" --year 2018 --venue CVPR
 ```
 
 按标题：
 
 ```bash
-python -m extract_refs --name "Mask R-CNN" --year 2017 --venue ICCV
+python main.py --name "Mask R-CNN" --year 2017 --venue ICCV
 ```
 
 如果你已经把项目安装成包，也可以直接使用：
@@ -57,7 +57,7 @@ extract-refs --doi "10.1109/CVPR.2018.00813"
 ### 4. 根据 manifest 重新下载
 
 ```bash
-python -m extract_refs.manifest_download --manifest ./data/resolve_manifest.csv --output-dir ./data
+python pdf_downloader.py --manifest ./data/resolve_manifest.csv --output-dir ./data
 ```
 
 或：

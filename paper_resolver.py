@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from . import core
+import paper_core as core
 
 
 STATUS_READY = "ready_download"

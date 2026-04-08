@@ -14,8 +14,8 @@ dependencies = [
 ]
 
 [project.scripts]
-extract-refs = "extract_refs.__main__:main"
-extract-refs-manifest = "extract_refs.manifest_download:main"
+extract-refs = "main:main"
+extract-refs-manifest = "pdf_downloader:main"
 
-[tool.setuptools.packages.find]
-include = ["extract_refs*"]
+[tool.setuptools]
+py-modules = ["main", "config", "paper_core", "paper_resolver", "pdf_downloader"]

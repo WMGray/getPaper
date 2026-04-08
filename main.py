@@ -15,9 +15,9 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from . import config
-from . import core
-from . import resolver as resolver_mod
+import config
+import paper_core as core
+import paper_resolver as resolver_mod
 
 
 def parse_args() -> argparse.Namespace:
