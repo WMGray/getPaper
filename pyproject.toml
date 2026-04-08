@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "extract-refs"
+version = "0.1.0"
+description = "根据 URL、DOI 或标题解析并下载单篇论文 PDF"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "requests>=2.31.0",
+  "lxml>=5.0.0",
+]
+
+[project.scripts]
+extract-refs = "extract_refs.__main__:main"
+extract-refs-manifest = "extract_refs.manifest_download:main"
+
+[tool.setuptools.packages.find]
+include = ["extract_refs*"]

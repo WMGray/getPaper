@@ -1,0 +1,17 @@
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+.env
+
+data/
+downloads/
+unpaywall_cache
+
+.DS_Store
+Thumbs.db
