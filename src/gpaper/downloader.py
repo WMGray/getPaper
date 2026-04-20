@@ -22,19 +22,26 @@ from .common import (
     ERROR_NONE,
     Record,
     Resolution,
+    build_semanticscholar_reader_url,
     build_output_filename,
     extract_arxiv_id,
     extract_doi,
     extract_html_metadata,
+    extract_semanticscholar_paper_id,
     is_arxiv_doi,
     is_arxiv_url,
     is_probable_pdf_url,
+    is_semanticscholar_url,
     is_url,
     pick_user_agent,
     sleep_for_rate_limit as pause_for_rate_limit,
     sleep_with_backoff,
 )
-from .search import DoiResolutionMixin, TitleResolutionMixin
+from .search import (
+    DoiResolutionMixin,
+    SemanticScholarResolutionMixin,
+    TitleResolutionMixin,
+)
 from .sources import ArxivResolutionMixin, VenueResolutionMixin
 
 
@@ -49,9 +56,20 @@ def classify_download_error(exc: Exception) -> str:
     return ERROR_DOWNLOAD_REQUEST_FAILED
 
 
+def detect_input_kind(raw: str, doi: str, arxiv_id: str) -> str:
+    if doi:
+        return "doi"
+    if arxiv_id and (is_arxiv_url(raw) or is_arxiv_doi(doi)):
+        return "arxiv"
+    if is_url(raw):
+        return "url"
+    return "title"
+
+
 class Downloader(
     ArxivResolutionMixin,
     VenueResolutionMixin,
+    SemanticScholarResolutionMixin,
     DoiResolutionMixin,
     TitleResolutionMixin,
 ):
@@ -137,22 +155,30 @@ class Downloader(
         raw = record.raw_input.strip()
         doi = extract_doi(raw)
         arxiv_id = extract_arxiv_id(raw)
+        input_kind = detect_input_kind(raw, doi, arxiv_id)
+        base_trace = [f"normalize_input: kind={input_kind}, value={raw}"]
+
+        def with_base_trace(resolution: Resolution) -> Resolution:
+            resolution.probe_trace = [*base_trace, *resolution.probe_trace]
+            return resolution
         # 阶段 1：输入若明确来自 arXiv，先尝试追正式发表版，失败再退回 arXiv PDF。
 
         # 阶段1：如果是 arXiv 相关的 URL 或 DOI，优先走 arXiv 专用链路。
         # 内部逻辑会尝试寻找这篇预印本是否已经正式发表，若发表则尝试获取正式版；否则回退预印本。
         if arxiv_id and (is_arxiv_url(raw) or is_arxiv_doi(doi)):
-            return self.resolve_arxiv_record(
+            return with_base_trace(
+                self.resolve_arxiv_record(
                 arxiv_id=arxiv_id,
                 fallback_title=record.title,
                 fallback_year=record.year,
                 fallback_venue=record.venue,
             )
+            )
 
         # 阶段 2：已经是明确的 PDF 直链时，直接返回，避免额外解析。
         if is_probable_pdf_url(raw):
             # 这里不立即下载，只是先把解析结果标成“已找到 PDF 候选”。
-            return Resolution(
+            return with_base_trace(Resolution(
                 status="resolved",
                 method="direct_pdf_url",
                 pdf_url=raw,
@@ -160,19 +186,30 @@ class Downloader(
                 year=record.year,
                 venue=record.venue,
                 source="input",
-            )
+                probe_trace=["input_direct_pdf: accepted probable PDF URL"],
+            ))
 
         if doi:
-            return self.resolve_from_doi(
+            return with_base_trace(self.resolve_from_doi(
                 doi=doi,
                 fallback_title=record.title,
                 fallback_year=record.year,
                 fallback_venue=record.venue,
-            )
+            ))
 
         # 走到这里通常说明输入不是 DOI，也不是直接 PDF，需要依赖 URL 或标题继续解析。
         # 阶段 3：普通 URL 先解析落地页；纯标题输入再走官方 venue 和学术检索回退链。
         if is_url(raw):
+            if is_semanticscholar_url(raw):
+                s2_resolution = self.resolve_semantic_scholar_url(
+                    url=raw,
+                    fallback_title=record.title,
+                    fallback_year=record.year,
+                    fallback_venue=record.venue,
+                )
+                if s2_resolution and s2_resolution.status == "resolved":
+                    return with_base_trace(s2_resolution)
+
             landing_resolution = self.resolve_from_landing_page(
                 url=raw,
                 fallback_title=record.title,
@@ -180,7 +217,7 @@ class Downloader(
                 fallback_venue=record.venue,
             )
             if landing_resolution.status == "resolved":
-                return landing_resolution
+                return with_base_trace(landing_resolution)
 
         title_query = record.title or raw
         official_resolution = self.resolve_official_venue_pdf(
@@ -193,7 +230,7 @@ class Downloader(
             official_resolution.method = (
                 f"title_official->{official_resolution.method}"
             )
-            return official_resolution
+            return with_base_trace(official_resolution)
 
         title_resolution = self.resolve_from_title(
             title_query=title_query,
@@ -201,10 +238,10 @@ class Downloader(
             fallback_venue=record.venue,
         )
         if title_resolution.status == "resolved":
-            return title_resolution
+            return with_base_trace(title_resolution)
 
         # 所有回退链都失败后，仍尽量把已知 DOI / landing_url / source 带回去。
-        return Resolution(
+        return with_base_trace(Resolution(
             status="not_found",
             method="all_fallbacks_exhausted",
             doi=title_resolution.doi,
@@ -215,7 +252,8 @@ class Downloader(
             venue=record.venue,
             detail=title_resolution.detail or "no valid open PDF was found",
             error_code=title_resolution.error_code or ERROR_ALL_FALLBACKS_EXHAUSTED,
-        )
+            probe_trace=list(title_resolution.probe_trace),
+        ))
 
     def resolve_from_landing_page(
         self,
@@ -310,6 +348,12 @@ class Downloader(
             final_url,
             metadata.get("doi") or extract_doi(final_url),
         )
+        if is_semanticscholar_url(final_url):
+            s2_reader_url = build_semanticscholar_reader_url(
+                extract_semanticscholar_paper_id(final_url)
+            )
+            if s2_reader_url:
+                publisher_candidates.append(s2_reader_url)
         # 先试 publisher 模板，再试 HTML 里提取到的候选链接。
         downloadable_candidate = self.pick_first_downloadable_pdf_candidate(
             publisher_candidates + metadata.get("pdf_candidates", []),

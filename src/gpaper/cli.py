@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
-from dataclasses import asdict
 from pathlib import Path
 
 from . import resolver as resolver_mod
@@ -37,6 +35,7 @@ def load_env_file(path: Path) -> dict[str, str]:
 
 
 def get_config_value(env_values: dict[str, str], key: str, default: str = "") -> str:
+    """环境变量优先于 `.env`，最后回退到默认值。"""
     return os.environ.get(key, env_values.get(key, default))
 
 
@@ -46,16 +45,13 @@ def build_runtime_args(cli_args: argparse.Namespace) -> argparse.Namespace:
     将命令行参数 (CLI)、本地 `.env` 环境变量文件以及系统环境变量进行智能合并。
     优先级机制：环境变量 (os.environ) > 命令行参数 > .env 文件 > 默认值。
     """
-    # 先把 `.env` 路径转成绝对路径，避免不同启动目录下解析结果不一致。
     env_path = Path(cli_args.env_file).resolve()
     env_values = load_env_file(env_path)
-    # `output_dir` 允许命令行覆盖；未显式传入时再回退到环境配置。
     output_dir = cli_args.output_dir or get_config_value(
         env_values,
         "EXTRACT_REFS_OUTPUT_DIR",
         "./data",
     )
-    # 这里统一返回一份运行时配置，后续模块只依赖这一份参数快照。
     return argparse.Namespace(
         url=getattr(cli_args, "url", ""),
         doi=getattr(cli_args, "doi", ""),
@@ -67,7 +63,9 @@ def build_runtime_args(cli_args: argparse.Namespace) -> argparse.Namespace:
         output_dir=output_dir,
         email=get_config_value(env_values, "EXTRACT_REFS_EMAIL", ""),
         s2_api_key=get_config_value(env_values, "EXTRACT_REFS_S2_API_KEY", ""),
-        openalex_api_key=get_config_value(env_values, "EXTRACT_REFS_OPENALEX_API_KEY", ""),
+        openalex_api_key=get_config_value(
+            env_values, "EXTRACT_REFS_OPENALEX_API_KEY", ""
+        ),
         timeout=int(get_config_value(env_values, "EXTRACT_REFS_TIMEOUT", "30")),
         retries=int(get_config_value(env_values, "EXTRACT_REFS_RETRIES", "2")),
         retry_wait=int(get_config_value(env_values, "EXTRACT_REFS_RETRY_WAIT", "2")),
@@ -87,7 +85,9 @@ def build_runtime_args(cli_args: argparse.Namespace) -> argparse.Namespace:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Resolve paper references and download PDFs.")
+    parser = argparse.ArgumentParser(
+        description="Resolve paper references and download PDFs."
+    )
     source_group = parser.add_mutually_exclusive_group(required=True)
     source_group.add_argument("--url", help="Paper URL, landing page, or PDF URL.")
     source_group.add_argument("--doi", help="Paper DOI.")
@@ -98,12 +98,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--venue", default="", help="Optional venue hint.")
     parser.add_argument("--env-file", default=".env", help="Environment file path.")
     parser.add_argument("--output-dir", default="", help="Output directory override.")
-    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing PDF.")
+    parser.add_argument(
+        "--overwrite", action="store_true", help="Overwrite existing PDF."
+    )
     return parser.parse_args()
 
 
 def pick_input_value(args: argparse.Namespace) -> tuple[str, str]:
-    # CLI 入口只允许三选一输入：url / doi / name。
     if args.url:
         return args.url, args.title or ""
     if args.doi:
@@ -112,7 +113,6 @@ def pick_input_value(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def build_resolution_from_row(row: resolver_mod.ResolveRow) -> Resolution:
-    # `Resolver` 产出的对象偏报告格式，这里转回下载器需要的 Resolution 结构。
     return Resolution(
         status="resolved",
         method=row.resolve_method,
@@ -125,7 +125,75 @@ def build_resolution_from_row(row: resolver_mod.ResolveRow) -> Resolution:
         source=row.source,
         detail=row.detail,
         error_code=row.error_code,
+        probe_trace=list(row.probe_trace),
     )
+
+
+def translate_status(status: str) -> str:
+    mapping = {
+        resolver_mod.STATUS_READY: "可直接下载",
+        resolver_mod.STATUS_MANUAL: "需人工处理",
+        resolver_mod.STATUS_NOT_FOUND: "未找到公开版本",
+        resolver_mod.STATUS_RATE_LIMITED: "触发限流",
+    }
+    return mapping.get(status, status)
+
+
+def translate_reason(row: resolver_mod.ResolveRow) -> str:
+    detail = row.detail or ""
+    error_code = row.error_code or ""
+
+    if row.status == resolver_mod.STATUS_READY and not detail:
+        if row.source == "semantic_scholar":
+            return "已通过 Semantic Scholar 自动探测到可下载 PDF"
+        if row.source == "arxiv" and row.venue:
+            return "已补全发表信息，当前返回可公开下载的 arXiv 版本"
+        return "已定位到可公开下载的 PDF"
+
+    if "fell back to arxiv version" in detail:
+        return "正式出版源不可直接公开获取，已自动回退到 arXiv 公开版"
+
+    if "identified paper" in detail.lower():
+        return "已识别论文元信息，但未找到可公开下载的 PDF"
+
+    # 针对常见的核心报错代码进行友好中文翻译
+    if error_code == "restricted_publisher_no_open_pdf":
+        return "已识别为正式出版源，但未找到可公开下载的 PDF (可能被付费墙锁定)"
+    if error_code == "all_fallbacks_exhausted":
+        return "尝试了所有回退策略，未能定位到有效的公开 PDF"
+    if "429" in detail or "rate limit" in detail.lower():
+        return "请求过于频繁，已被目标网站临时限流"
+    if "forbidden" in detail.lower() or "403" in detail:
+        return "目标服务器拒绝访问 (Forbidden)"
+    return detail or "未知原因"
+
+
+def print_formatted_summary(row: resolver_mod.ResolveRow, args: argparse.Namespace) -> None:
+    input_label = "输入(url)"
+    if args.doi:
+        input_label = "输入(doi)"
+    elif args.name:
+        input_label = "输入(title)"
+
+    print("\n[gpaper] 论文解析结果\n")
+    print(f"{input_label.ljust(12)}: {row.raw_input}")
+    print(f"{'标题'.ljust(12)}: {row.title}")
+    print(f"{'DOI'.ljust(14)}: {row.doi or '-'}")
+    print(f"{'年份'.ljust(12)}: {row.year or '-'}")
+    print(f"{'期刊/会议'.ljust(10)}: {row.venue or '-'}")
+    print(f"{'元数据来源'.ljust(10)}: {row.metadata_source or '-'}")
+    print(f"{'置信度'.ljust(11)}: {row.metadata_confidence or '-'}")
+    print("")
+    print(f"{'状态'.ljust(12)}: {translate_status(row.status)}")
+    print(f"{'原因'.ljust(12)}: {translate_reason(row)}")
+    print(f"{'错误码'.ljust(11)}: {row.error_code or '-'}")
+    print(f"{'下载链接'.ljust(10)}: {row.pdf_url or '-'}")
+    if row.probe_trace:
+        print("")
+        print("探针链路:")
+        for index, step in enumerate(row.probe_trace, start=1):
+            print(f"  {index}. {step}")
+    print("")
 
 
 def print_manual_message(
@@ -136,16 +204,25 @@ def print_manual_message(
     reason = detail or row.detail or "no downloadable PDF found"
     final_error_code = error_code or row.error_code
     reason_text = f"[{final_error_code}] {reason}" if final_error_code else reason
-    print(f"[{row.index}] manual step required: {reason_text}")
+    # 如果已经有了结构化打印，这里可以保持精简或仅在出错时最后提示一下
+    if not final_error_code:
+        print(f"[{row.index}] manual step required: {reason_text}")
 
 
 def main() -> int:
-    # 第一步先把 CLI 参数和环境配置合并成统一的运行时参数。
-    args = build_runtime_args(parse_args())
+    """
+    【主流程流转】：整个 CLI 工具的入口。
+    1. 解析并合并系统配置（CLI + .env）。
+    2. 将用户输入组装成标准化的 Record 对象。
+    3. 关键设计：实例化 Downloader 和 Resolver。这两者共用同一个 requests.Session，
+       这能够完美复用 TCP 连接池，并继承在落地页解析阶段可能获得的 Cookie 及授权信息，大幅提高下载成功率。
+    4. 根据解析返回的 ResolverRow 状态，决定执行最终下载或是返回人工处理建议。
+    """
+    cli_args = parse_args()
+    args = build_runtime_args(cli_args)
     output_dir = Path(args.output_dir).resolve()
     value, title = pick_input_value(args)
 
-    # CLI 每次只处理一条输入，因此直接构造单条 Record。
     record = Record(
         index=1,
         raw_input=value,
@@ -153,40 +230,35 @@ def main() -> int:
         year=args.year,
         venue=args.venue,
     )
-    # 初始化下载器，负责后续 PDF 下载
-    downloader = Downloader(args)  
-    # 初始化解析器，负责根据输入信息解析论文来源与状态
-    resolver = resolver_mod.Resolver(args, downloader=downloader)  
-    # 执行解析，返回当前记录对应的解析结果行。
+    downloader = Downloader(args)
+    resolver = resolver_mod.Resolver(args, downloader=downloader)
+    
+    # 执行解析
     row = resolver.resolve(record, output_dir)
-    # 先打印 JSON，方便外部脚本消费解析结果。
-    print(json.dumps(asdict(row), ensure_ascii=False))
+    
+    # 【关键修改】：打印结构化的中文摘要，而非 JSON 全量 dump
+    print_formatted_summary(row, cli_args)
 
     success = 0
     skipped = 0
     manual = 0
 
-    # 只有解析阶段明确给出了可下载 PDF，才进入真正下载。
     if row.status == resolver_mod.STATUS_READY:
         resolved = build_resolution_from_row(row)
         result = downloader.download_pdf(record, resolved, output_dir)
         if result.get("status") == "downloaded":
             success += 1
-            print(f"[{row.index}] downloaded: {result['file_path']}")
+            print(f"[{row.index}] 下载成功: {result['file_path']}")
         elif result.get("status") == "skipped_exists":
             skipped += 1
-            print(f"[{row.index}] already exists: {result['file_path']}")
+            print(f"[{row.index}] 文件已存在: {result['file_path']}")
         else:
-            # 下载失败时，把下载阶段的 detail/error_code 透传给人工处理提示。
             manual += 1
-            print_manual_message(row, result.get("detail"), result.get("error_code"))
+            print(f"[{row.index}] 下载失败: {result.get('detail')}")
     else:
-        # 解析阶段没有拿到 ready_download 时，直接进入人工处理分支。
         manual += 1
-        print_manual_message(row)
 
-    # 输出一行摘要，方便 shell 脚本或批处理做统计。
-    print(f"done: success={success}, skipped={skipped}, manual={manual}")
+    print(f"\n完成统计: 成功 {success}, 已跳过 {skipped}, 需人工/失败 {manual}")
     return 0
 
 

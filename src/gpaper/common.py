@@ -28,6 +28,7 @@ USER_AGENT = USER_AGENTS[0]
 
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+\b", re.I)
 ARXIV_ID_RE = re.compile(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", re.I)
+SEMANTIC_SCHOLAR_PAPER_ID_RE = re.compile(r"\b[a-f0-9]{40}\b", re.I)
 URL_RE = re.compile(r"^https?://", re.I)
 
 BLOCKED_DOMAINS = (
@@ -37,30 +38,52 @@ BLOCKED_DOMAINS = (
     "z-lib.",
 )
 LOW_CONFIDENCE_DOI_PREFIXES = ("10.65215/",)
+# 这里统一覆盖常见会议缩写与抓取时更常出现的 venue 全称/变体，
+# 这样 metadata 即使是 full name，也能顺利打通官方下载渠道。
 VENUE_PATTERNS = {
-    r"\bCVPR\b": "CVPR",
-    r"\bICCV\b": "ICCV",
-    r"\bECCV\b": "ECCV",
-    r"\bWACV\b": "WACV",
-    r"\bNEURIPS\b": "NeurIPS",
-    r"\bNIPS\b": "NeurIPS",
-    r"\bACL\b": "ACL",
-    r"\bEMNLP\b": "EMNLP",
-    r"\bNAACL\b": "NAACL",
-    r"\bEACL\b": "EACL",
-    r"\bCOLING\b": "COLING",
-    r"\bTACL\b": "TACL",
-    r"\bICLR\b": "ICLR",
-    r"\bTMLR\b": "TMLR",
-    r"\bACM\s+MULTIMEDIA\b": "ACMMM",
-    r"\bACMMM\b": "ACMMM",
-    r"\bICML\b": "ICML",
-    r"\bAISTATS\b": "AISTATS",
-    r"\bCoRL\b": "CoRL",
-    r"\bUAI\b": "UAI",
-    r"\bCOLT\b": "COLT",
-    r"\bAAAI\b": "AAAI",
-    r"\bIJCAI\b": "IJCAI",
+    r"\bcvpr\b": "CVPR",
+    r"\b(?:ieee(?:\s+cvf)?\s+)?(?:conference on computer vision and pattern recognition|computer vision and pattern recognition conference)\b": "CVPR",
+    r"\biccv\b": "ICCV",
+    r"\b(?:ieee(?:\s+cvf)?\s+)?international conference on computer vision\b": "ICCV",
+    r"\beccv\b": "ECCV",
+    r"\beuropean conference on computer vision\b": "ECCV",
+    r"\bwacv\b": "WACV",
+    r"\b(?:ieee(?:\s+cvf)?\s+)?(?:winter conference on applications of computer vision|workshop winter conference on applications of computer vision)\b": "WACV",
+    r"\bneurips\b": "NeurIPS",
+    r"\bnips\b": "NeurIPS",
+    r"\b(?:conference on neural information processing systems|neural information processing systems)\b": "NeurIPS",
+    r"\bacl\b": "ACL",
+    r"\bannual meeting of the association for computational linguistics\b": "ACL",
+    r"\bemnlp\b": "EMNLP",
+    r"\bempirical methods in natural language processing\b": "EMNLP",
+    r"\bnaacl\b": "NAACL",
+    r"\bnorth american chapter of the association for computational linguistics\b": "NAACL",
+    r"\beacl\b": "EACL",
+    r"\beuropean chapter of the association for computational linguistics\b": "EACL",
+    r"\bcoling\b": "COLING",
+    r"\binternational conference on computational linguistics\b": "COLING",
+    r"\btacl\b": "TACL",
+    r"\btransactions of the association for computational linguistics\b": "TACL",
+    r"\biclr\b": "ICLR",
+    r"\binternational conference on learning representations\b": "ICLR",
+    r"\btmlr\b": "TMLR",
+    r"\btransactions on machine learning research\b": "TMLR",
+    r"\bacm multimedia\b": "ACMMM",
+    r"\bacmmm\b": "ACMMM",
+    r"\bicml\b": "ICML",
+    r"\binternational conference on machine learning\b": "ICML",
+    r"\baistats\b": "AISTATS",
+    r"\b(?:international conference on artificial intelligence and statistics|artificial intelligence and statistics)\b": "AISTATS",
+    r"\bcorl\b": "CoRL",
+    r"\bconference on robot learning\b": "CoRL",
+    r"\buai\b": "UAI",
+    r"\b(?:conference on uncertainty in artificial intelligence|uncertainty in artificial intelligence)\b": "UAI",
+    r"\bcolt\b": "COLT",
+    r"\bconference on learning theory\b": "COLT",
+    r"\baaai\b": "AAAI",
+    r"\b(?:proceedings of the )?aaai conference on artificial intelligence\b": "AAAI",
+    r"\bijcai\b": "IJCAI",
+    r"\binternational joint conference on artificial intelligence\b": "IJCAI",
 }
 
 ERROR_NONE = ""
@@ -105,6 +128,7 @@ class Resolution:
     source: str = ""
     detail: str = ""
     error_code: str = ""
+    probe_trace: list[str] = field(default_factory=list)
 
 
 def sleep_with_backoff(base_wait: int, attempt: int) -> None:
@@ -141,6 +165,30 @@ def is_probable_pdf_url(text: str) -> bool:
     if "dl.acm.org" in host and "/doi/pdf/" in path:
         return True
     return False
+
+
+def is_semanticscholar_url(text: str) -> bool:
+    return urlparse(text.strip()).netloc.lower().endswith("semanticscholar.org")
+
+
+def extract_semanticscholar_paper_id(text: str) -> str:
+    parsed = urlparse(text.strip())
+    if not parsed.netloc.lower().endswith("semanticscholar.org"):
+        return ""
+    path_parts = [segment for segment in parsed.path.split("/") if segment]
+    for part in reversed(path_parts):
+        match = SEMANTIC_SCHOLAR_PAPER_ID_RE.fullmatch(part)
+        if match:
+            return match.group(0).lower()
+    match = SEMANTIC_SCHOLAR_PAPER_ID_RE.search(parsed.path)
+    return match.group(0).lower() if match else ""
+
+
+def build_semanticscholar_reader_url(paper_id: str) -> str:
+    normalized = paper_id.strip().lower()
+    if not SEMANTIC_SCHOLAR_PAPER_ID_RE.fullmatch(normalized):
+        return ""
+    return f"https://www.semanticscholar.org/reader/{normalized}"
 
 
 def is_arxiv_url(text: str) -> bool:
@@ -204,8 +252,10 @@ def extract_year(text: str) -> str:
 
 
 def normalize_venue_hint(text: str) -> str:
+    # 先把 `/:-,()` 这类分隔符统一压成空格，降低 full name 变体的匹配难度。
+    normalized = re.sub(r"[^a-zA-Z0-9]+", " ", text or "").strip()
     for pattern, code in VENUE_PATTERNS.items():
-        if re.search(pattern, text or "", re.I):
+        if re.search(pattern, normalized, re.I):
             return code
     return ""
 
@@ -318,6 +368,7 @@ def extract_html_metadata(*, base_url: str, text: str) -> dict[str, Any]:
             or "/pdf/" in href_lower
             or href_lower.endswith("/pdf")
             or "download pdf" in text_value
+            or "view pdf" in text_value
             or text_value == "pdf"
         ):
             pdf_candidates.append(urljoin(base_url, href))
@@ -463,10 +514,12 @@ __all__ = [
     "USER_AGENT",
     "USER_AGENTS",
     "build_output_filename",
+    "build_semanticscholar_reader_url",
     "extract_arxiv_id",
     "extract_crossref_year",
     "extract_doi",
     "extract_html_metadata",
+    "extract_semanticscholar_paper_id",
     "extract_year",
     "first_non_empty",
     "first_or_empty",
@@ -476,6 +529,7 @@ __all__ = [
     "is_low_confidence_doi",
     "is_probable_pdf_url",
     "is_published_candidate",
+    "is_semanticscholar_url",
     "is_url",
     "normalize_doi_url",
     "normalize_title",

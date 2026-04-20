@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import difflib
 import re
-from urllib.parse import quote, urlparse
+from typing import Any
+from urllib.parse import urlparse
 
 from .common import (
     ERROR_DOI_CYCLE_GUARD,
@@ -22,7 +23,7 @@ from .common import (
     pick_best_title_candidate,
     unique_keep_order,
 )
-
+from .semantic_scholar import SEMANTIC_SCHOLAR_FIELDS, SemanticScholarResolutionMixin
 
 class DoiResolutionMixin:
     def resolve_from_doi(
@@ -35,20 +36,11 @@ class DoiResolutionMixin:
         visited_dois: set[str] | None = None,
         visited_urls: set[str] | None = None,
     ) -> Resolution:
-        """
-        【多源 DOI 回退链核心策略】：
-        若官方直接提取失败，则启动按优先级排序的回退链：
-        1. Publisher Pattern: 直接根据 DOI 前缀暴力推断出版商 PDF 下载格式。
-        2. Unpaywall: 著名的开放获取文献数据库接口。
-        3. Semantic Scholar: 基于图谱的开放学术搜索 API。
-        4. OpenAlex: 全面的开放学术元数据目录。
-        5. DOI 落地页解析: 请求 `https://doi.org/...` 并在其最终重定向的页面里通过正则/Meta标签盲搜 PDF。
-        """
+        """DOI 主链：S2 detail -> 官方渠道 -> S2 开放 PDF -> arXiv 兜底。"""
         normalized_doi = normalize_doi_url(doi).lower()
         visited_dois = set(visited_dois or set())
         visited_urls = set(visited_urls or set())
         if normalized_doi in visited_dois:
-            # DOI 跳 DOI 或 DOI 跳 landing page 再跳回 DOI 时，要防止无限递归。
             return Resolution(
                 status="not_found",
                 method="doi_cycle_guard",
@@ -58,227 +50,111 @@ class DoiResolutionMixin:
                 venue=fallback_venue,
                 detail="detected DOI resolution cycle",
                 error_code=ERROR_DOI_CYCLE_GUARD,
+                probe_trace=[f"doi_detail: {doi}", "doi_step: cycle_guard -> hit"],
             )
         visited_dois.add(normalized_doi)
 
-        # 如果用户已经给了较可靠的 venue/year，先尝试官方会场通道。
+        trace = [f"doi_detail: {doi}"]
+
+        # 1) 先用 DOI 直查 Semantic Scholar 详情接口。
+        s2_data = self.query_semantic_scholar_paper_by_id(f"DOI:{normalize_doi_url(doi)}")
+        if not s2_data:
+            return Resolution(
+                status="not_found",
+                method="doi_fallback",
+                doi=doi,
+                title=fallback_title,
+                year=fallback_year,
+                venue=fallback_venue,
+                detail="semantic scholar detail lookup returned no record",
+                error_code=ERROR_DOI_FALLBACK_FAILED,
+                probe_trace=[*trace, "doi_step: s2_detail -> miss"],
+            )
+
+        external_ids = s2_data.get("externalIds") or {}
+        title = s2_data.get("title") or fallback_title
+        year = str(s2_data.get("year") or fallback_year or "")
+        venue = s2_data.get("venue") or fallback_venue
+        resolved_doi = external_ids.get("DOI") or doi
+        open_pdf = ((s2_data.get("openAccessPdf") or {}).get("url")) or ""
+        arxiv_id = external_ids.get("ArXiv") or ""
+        trace.append(
+            (
+                "doi_step: s2_detail -> hit "
+                f"(year={year or '-'}, venue={venue or '-'}, open_pdf={bool(open_pdf)}, arxiv={arxiv_id or '-'})"
+            )
+        )
+
+        # 2) 若存在官方开放会议渠道，优先走官方渠道下载。
         official = self.resolve_official_venue_pdf(
-            title=fallback_title,
-            year=fallback_year,
-            venue=fallback_venue,
+            title=title,
+            year=year,
+            venue=venue,
         )
         if official:
-            official.method = f"doi_official->{official.method}"
-            official.doi = official.doi or doi
+            official.method = f"doi_s2_official->{official.method}"
+            official.doi = official.doi or resolved_doi
+            official.probe_trace = [
+                *trace,
+                "doi_step: official_channel -> hit",
+                *official.probe_trace,
+            ]
             return official
 
-        # 再按成本和可靠性从强到弱依次尝试多个 DOI 回退来源。
-        steps = [
-            self.resolve_doi_via_publisher_patterns,
-            self.resolve_doi_via_unpaywall,
-            self.resolve_doi_via_semantic_scholar,
-            self.resolve_doi_via_openalex,
-            self.resolve_doi_via_doi_landing,
-        ]
-        errors: list[str] = []
-        for step in steps:
-            try:
-                resolved = step(
-                    doi=doi,
-                    fallback_title=fallback_title,
-                    fallback_year=fallback_year,
-                    fallback_venue=fallback_venue,
-                    visited_dois=visited_dois,
-                    visited_urls=visited_urls,
-                )
-                if resolved and resolved.method in {
-                    "doi_cycle_guard",
-                    "landing_page_cycle_guard",
-                }:
-                    return resolved
-                if resolved and resolved.pdf_url:
-                    return resolved
-            except Exception as exc:  # noqa: BLE001
-                # 单个来源失败不直接中断，把异常记下来继续试下一条回退链。
-                errors.append(f"{step.__name__}: {exc}")
-
-        return Resolution(
-            status="not_found",
-            method="doi_fallback",
-            doi=doi,
-            title=fallback_title,
-            year=fallback_year,
-            venue=fallback_venue,
-            detail="; ".join(errors)[:500],
-            error_code=ERROR_DOI_FALLBACK_FAILED,
-        )
-
-    def resolve_doi_via_unpaywall(
-        self,
-        *,
-        doi: str,
-        fallback_title: str = "",
-        fallback_year: str = "",
-        fallback_venue: str = "",
-        visited_dois: set[str] | None = None,
-        visited_urls: set[str] | None = None,
-    ) -> Resolution | None:
-        del visited_dois, visited_urls
-        if not self.args.email:
-            return None
-        response = self.request(
-            "GET",
-            f"https://api.unpaywall.org/v2/{quote(doi)}",
-            params={"email": self.args.email},
-        )
-        data = response.json()
-        candidates: list[str] = []
-        best = data.get("best_oa_location") or {}
-        # best_oa_location 不一定覆盖所有开放版本，因此把 oa_locations 一并扫描。
-        if best.get("url_for_pdf"):
-            candidates.append(best["url_for_pdf"])
-        for item in data.get("oa_locations", []) or []:
-            if item.get("url_for_pdf"):
-                candidates.append(item["url_for_pdf"])
-        for candidate in unique_keep_order(candidates)[:3]:
-            if is_http_url(candidate):
-                # 这里只返回首个可用候选，避免把多个等价开放版本都带回上层。
-                return Resolution(
-                    status="resolved",
-                    method="doi_unpaywall",
-                    pdf_url=candidate,
-                    landing_url=best.get("url") or "",
-                    doi=doi,
-                    title=data.get("title") or fallback_title,
-                    year=str(data.get("year") or fallback_year or ""),
-                    venue=data.get("journal_name") or fallback_venue,
-                    source="unpaywall",
-                )
-        return None
-
-    def resolve_doi_via_semantic_scholar(
-        self,
-        *,
-        doi: str,
-        fallback_title: str = "",
-        fallback_year: str = "",
-        fallback_venue: str = "",
-        visited_dois: set[str] | None = None,
-        visited_urls: set[str] | None = None,
-    ) -> Resolution | None:
-        del visited_dois, visited_urls
-        headers_backup = dict(self.session.headers)
-        # 临时注入 API key，调用结束后恢复 session 头，避免污染其他请求。
-        if self.args.s2_api_key:
-            self.session.headers["x-api-key"] = self.args.s2_api_key
-        try:
-            response = self.request(
-                "GET",
-                f"https://api.semanticscholar.org/graph/v1/paper/DOI:{quote(doi)}",
-                params={
-                    "fields": "title,year,venue,externalIds,isOpenAccess,openAccessPdf,url"
-                },
-            )
-            data = response.json()
-        finally:
-            self.session.headers.clear()
-            self.session.headers.update(headers_backup)
-
-        pdf_url = ((data.get("openAccessPdf") or {}).get("url")) or ""
-        if not pdf_url:
-            return None
-        return Resolution(
-            status="resolved",
+        # 3) 官方渠道不可用，再尝试 S2 返回的 openAccessPdf / reader 候选。
+        s2_resolution = self.resolve_semantic_scholar_data(
+            data=s2_data,
             method="doi_semantic_scholar",
-            pdf_url=pdf_url,
-            landing_url=data.get("url") or "",
-            doi=((data.get("externalIds") or {}).get("DOI")) or doi,
-            title=data.get("title") or fallback_title,
-            year=str(data.get("year") or fallback_year or ""),
-            venue=data.get("venue") or fallback_venue,
-            source="semantic_scholar",
-        )
-
-    def resolve_doi_via_openalex(
-        self,
-        *,
-        doi: str,
-        fallback_title: str = "",
-        fallback_year: str = "",
-        fallback_venue: str = "",
-        visited_dois: set[str] | None = None,
-        visited_urls: set[str] | None = None,
-    ) -> Resolution | None:
-        del visited_dois, visited_urls
-        params = {
-            "filter": f"doi:https://doi.org/{doi}",
-            "per_page": 1,
-            "select": (
-                "title,display_name,publication_year,primary_location,"
-                "best_oa_location,open_access,content_url"
-            ),
-        }
-        if self.args.openalex_api_key:
-            params["api_key"] = self.args.openalex_api_key
-        try:
-            response = self.request(
-                "GET",
-                "https://api.openalex.org/works",
-                params=params,
-            )
-        except Exception:
-            return None
-
-        results = response.json().get("results") or []
-        if not results:
-            return None
-        item = results[0]
-        # OpenAlex 可能给出多个开放地址，这里按“最可能是正文 PDF”的顺序试。
-        candidates = [
-            ((item.get("best_oa_location") or {}).get("pdf_url")) or "",
-            ((item.get("primary_location") or {}).get("pdf_url")) or "",
-            item.get("content_url") or "",
-            ((item.get("open_access") or {}).get("oa_url")) or "",
-        ]
-        for candidate in unique_keep_order(candidates)[:3]:
-            if is_http_url(candidate):
-                return Resolution(
-                    status="resolved",
-                    method="doi_openalex",
-                    pdf_url=candidate,
-                    doi=doi,
-                    title=item.get("title") or item.get("display_name") or fallback_title,
-                    year=str(item.get("publication_year") or fallback_year or ""),
-                    venue=fallback_venue,
-                    source="openalex",
-                )
-        return None
-
-    def resolve_doi_via_doi_landing(
-        self,
-        *,
-        doi: str,
-        fallback_title: str = "",
-        fallback_year: str = "",
-        fallback_venue: str = "",
-        visited_dois: set[str] | None = None,
-        visited_urls: set[str] | None = None,
-    ) -> Resolution | None:
-        # DOI 官方入口本质上也是一个 landing page，因此复用同一套解析逻辑。
-        landing_url = f"https://doi.org/{quote(doi)}"
-        resolved = self.resolve_from_landing_page(
-            url=landing_url,
-            fallback_title=fallback_title,
-            fallback_year=fallback_year,
-            fallback_venue=fallback_venue,
-            visited_dois=visited_dois,
+            input_url=s2_data.get("url") or "",
+            fallback_title=title,
+            fallback_year=year,
+            fallback_venue=venue,
+            visited_dois=visited_dois | {normalized_doi},
             visited_urls=visited_urls,
         )
-        if resolved.status == "resolved":
-            resolved.method = f"doi_landing->{resolved.method}"
-            resolved.doi = resolved.doi or doi
-            return resolved
-        return None
+        if s2_resolution and s2_resolution.pdf_url:
+            s2_resolution.probe_trace = [
+                *trace,
+                "doi_step: s2_open_access -> hit",
+                *s2_resolution.probe_trace,
+            ]
+            return s2_resolution
+
+        # 4) 若仍失败，再检查 arXiv 版本兜底。
+        if arxiv_id:
+            return Resolution(
+                status="resolved",
+                method="doi_s2_arxiv_fallback",
+                pdf_url=f"https://arxiv.org/pdf/{arxiv_id}.pdf",
+                landing_url=f"https://arxiv.org/abs/{arxiv_id}",
+                doi=resolved_doi,
+                title=title,
+                year=year,
+                venue=venue,
+                source="arxiv",
+                detail="published version is not openly downloadable; fallback to arXiv",
+                probe_trace=[
+                    *trace,
+                    f"doi_step: arxiv_fallback -> {arxiv_id}",
+                ],
+            )
+
+        # 5) ??????????????????? PDF?
+        return Resolution(
+            status="not_found",
+            method="doi_recognized_no_open_pdf",
+            doi=resolved_doi,
+            title=title,
+            year=year,
+            venue=venue,
+            source="semantic_scholar",
+            detail="identified paper, but no publicly downloadable PDF was found",
+            error_code=ERROR_DOI_FALLBACK_FAILED,
+            probe_trace=[
+                *trace,
+                "doi_step: no_open_pdf -> recognized metadata only",
+            ],
+        )
 
     def build_publisher_pdf_candidates(
         self,
@@ -316,35 +192,6 @@ class DoiResolutionMixin:
             )
 
         return unique_keep_order(candidates)
-
-    def resolve_doi_via_publisher_patterns(
-        self,
-        *,
-        doi: str,
-        fallback_title: str = "",
-        fallback_year: str = "",
-        fallback_venue: str = "",
-        visited_dois: set[str] | None = None,
-        visited_urls: set[str] | None = None,
-    ) -> Resolution | None:
-        del visited_dois, visited_urls
-        # 这一支完全不查元数据接口，只靠已知 publisher URL 模板做快速命中。
-        downloadable = self.pick_first_downloadable_pdf_candidate(
-            self.build_publisher_pdf_candidates("", doi),
-        )
-        if not downloadable:
-            return None
-        return Resolution(
-            status="resolved",
-            method="doi_publisher_pattern",
-            pdf_url=downloadable[0],
-            landing_url=downloadable[1],
-            doi=doi,
-            title=fallback_title,
-            year=fallback_year,
-            venue=fallback_venue,
-            source="publisher_pattern",
-        )
 
     def pick_first_downloadable_pdf_candidate(
         self,
@@ -410,6 +257,7 @@ class TitleResolutionMixin:
             self.resolve_title_via_openalex,
         ]
         errors: list[str] = []
+        trace = [f"title_query: {title_query}"]
         # 即使没拿到 PDF，也尽量保留 DOI/landing_url 这样的半解析结果用于后续兜底。
         partial_resolution: Resolution | None = None
         for step in steps:
@@ -420,11 +268,18 @@ class TitleResolutionMixin:
                     fallback_venue=fallback_venue,
                 )
                 if resolved and resolved.status == "resolved":
+                    resolved.probe_trace = [
+                        *trace,
+                        f"title_step: {step.__name__} -> hit",
+                        *resolved.probe_trace,
+                    ]
                     return resolved
                 if resolved and partial_resolution is None:
                     partial_resolution = resolved
+                trace.append(f"title_step: {step.__name__} -> miss")
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{step.__name__}: {exc}")
+                trace.append(f"title_step: {step.__name__} -> error={exc}")
 
         return Resolution(
             status="not_found",
@@ -445,7 +300,104 @@ class TitleResolutionMixin:
                 if partial_resolution and partial_resolution.error_code
                 else ERROR_TITLE_SEARCH_FAILED
             ),
+            probe_trace=[
+                *trace,
+                *(partial_resolution.probe_trace if partial_resolution else []),
+            ],
         )
+
+    def build_s2_bulk_search_queries(
+        self,
+        *,
+        title_query: str,
+        fallback_year: str = "",
+        fallback_venue: str = "",
+    ) -> list[tuple[str, dict[str, Any]]]:
+        # 按“标题 / 标题+年份 / 标题+venue / 仅开放 PDF”构造 bulk search 查询。
+        queries: list[tuple[str, dict[str, Any]]] = [
+            (
+                "title_exact",
+                {
+                    "query": title_query,
+                    "fields": SEMANTIC_SCHOLAR_FIELDS,
+                    "limit": 10,
+                },
+            ),
+        ]
+        if fallback_year:
+            queries.append(
+                (
+                    "title_year",
+                    {
+                        "query": title_query,
+                        "year": fallback_year,
+                        "fields": SEMANTIC_SCHOLAR_FIELDS,
+                        "limit": 10,
+                    },
+                )
+            )
+        if fallback_venue:
+            queries.append(
+                (
+                    "title_venue",
+                    {
+                        "query": title_query,
+                        "venue": fallback_venue,
+                        "fields": SEMANTIC_SCHOLAR_FIELDS,
+                        "limit": 10,
+                    },
+                )
+            )
+        queries.append(
+            (
+                "title_open_pdf",
+                {
+                    "query": title_query,
+                    "openAccessPdf": "true",
+                    "fields": SEMANTIC_SCHOLAR_FIELDS,
+                    "limit": 10,
+                },
+            )
+        )
+        return queries
+
+    def query_s2_title_candidates_bulk(
+        self,
+        *,
+        title_query: str,
+        fallback_year: str = "",
+        fallback_venue: str = "",
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        # 统一调用 S2 bulk search，并把每轮查询结果写入 trace。
+        headers_backup = dict(self.session.headers)
+        if self.args.s2_api_key:
+            self.session.headers["x-api-key"] = self.args.s2_api_key
+        try:
+            candidates: list[dict[str, str]] = []
+            trace: list[str] = []
+            for label, params in self.build_s2_bulk_search_queries(
+                title_query=title_query,
+                fallback_year=fallback_year,
+                fallback_venue=fallback_venue,
+            ):
+                try:
+                    response = self.request(
+                        "GET",
+                        "https://api.semanticscholar.org/graph/v1/paper/search/bulk",
+                        params=params,
+                    )
+                    items = response.json().get("data") or []
+                except Exception as exc:  # noqa: BLE001
+                    trace.append(f"s2_bulk:{label} -> error={exc}")
+                    continue
+
+                trace.append(f"s2_bulk:{label} -> {len(items)} candidate(s)")
+                for item in items:
+                    candidates.append(self.build_s2_candidate(item, query_label=label))
+            return candidates, trace
+        finally:
+            self.session.headers.clear()
+            self.session.headers.update(headers_backup)
 
     def resolve_title_via_semantic_scholar(
         self,
@@ -454,64 +406,68 @@ class TitleResolutionMixin:
         fallback_year: str = "",
         fallback_venue: str = "",
     ) -> Resolution | None:
-        headers_backup = dict(self.session.headers)
-        if self.args.s2_api_key:
-            self.session.headers["x-api-key"] = self.args.s2_api_key
-        try:
-            response = self.request(
-                "GET",
-                "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={
-                    "query": title_query,
-                    "limit": 5,
-                    "fields": "title,year,venue,externalIds,url,openAccessPdf",
-                },
-            )
-            data = response.json().get("data") or []
-        finally:
-            self.session.headers.clear()
-            self.session.headers.update(headers_backup)
+        candidates, bulk_trace = self.query_s2_title_candidates_bulk(
+            title_query=title_query,
+            fallback_year=fallback_year,
+            fallback_venue=fallback_venue,
+        )
 
         best = pick_best_title_candidate(
             title_query,
-            [
-                {
-                    "title": item.get("title", ""),
-                    "year": str(item.get("year") or ""),
-                    "venue": item.get("venue", ""),
-                    "doi": ((item.get("externalIds") or {}).get("DOI")) or "",
-                    "pdf_url": ((item.get("openAccessPdf") or {}).get("url")) or "",
-                    "landing_url": item.get("url") or "",
-                    "source": "semantic_scholar",
-                }
-                for item in data
-            ],
+            candidates,
             fallback_year=fallback_year,
             fallback_venue=fallback_venue,
         )
         if not best:
             return None
         # S2 如果已经直接给出开放 PDF，就不用再绕回 DOI 链。
-        if best.get("pdf_url"):
-            return Resolution(
-                status="resolved",
+        if best.get("pdf_url") or best.get("landing_url") or best.get("arxiv_id"):
+            s2_resolution = self.resolve_semantic_scholar_data(
+                data={
+                    "title": best.get("title", ""),
+                    "year": best.get("year", ""),
+                    "venue": best.get("venue", ""),
+                    "url": best.get("landing_url", ""),
+                    "externalIds": {
+                        "DOI": best.get("doi", ""),
+                        "ArXiv": best.get("arxiv_id", ""),
+                    },
+                    "openAccessPdf": {"url": best.get("pdf_url", "")},
+                },
                 method="title_semantic_scholar",
-                pdf_url=best["pdf_url"],
-                landing_url=best.get("landing_url", ""),
-                doi=best.get("doi", ""),
-                title=best.get("title", ""),
-                year=best.get("year", ""),
-                venue=best.get("venue", ""),
-                source="semantic_scholar",
+                input_url=best.get("landing_url", ""),
+                fallback_title=best.get("title", "") or title_query,
+                fallback_year=best.get("year", "") or fallback_year,
+                fallback_venue=best.get("venue", "") or fallback_venue,
             )
+            if s2_resolution:
+                s2_resolution.probe_trace = [
+                    *bulk_trace,
+                    (
+                        "s2_bulk: best="
+                        f"{best.get('query_label', '-')}, year={best.get('year', '-')}, "
+                        f"venue={best.get('venue', '-')}, doi={best.get('doi', '-')}"
+                    ),
+                    *s2_resolution.probe_trace,
+                ]
+                return s2_resolution
         if best.get("doi"):
-            # 没直接 PDF 时，把最像的候选 DOI 交回 DOI 链继续追正文。
-            return self.resolve_from_doi(
+            resolved = self.resolve_from_doi(
                 doi=best["doi"],
                 fallback_title=best.get("title", "") or title_query,
                 fallback_year=best.get("year", ""),
                 fallback_venue=best.get("venue", ""),
             )
+            resolved.probe_trace = [
+                *bulk_trace,
+                (
+                    "s2_bulk: best="
+                    f"{best.get('query_label', '-')}, year={best.get('year', '-')}, "
+                    f"venue={best.get('venue', '-')}, doi={best.get('doi', '-')}"
+                ),
+                *resolved.probe_trace,
+            ]
+            return resolved
         return None
 
     def resolve_title_via_crossref(
@@ -714,4 +670,8 @@ class TitleResolutionMixin:
         return pick_best_title_candidate(title_query, candidates)
 
 
-__all__ = ["DoiResolutionMixin", "TitleResolutionMixin"]
+__all__ = [
+    "DoiResolutionMixin",
+    "SemanticScholarResolutionMixin",
+    "TitleResolutionMixin",
+]

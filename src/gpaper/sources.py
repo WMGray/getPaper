@@ -57,77 +57,102 @@ class ArxivResolutionMixin:
         fallback_year: str = "",
         fallback_venue: str = "",
     ) -> Resolution:
-        """
-        【arXiv 智能流转机制】：
-        不仅是简单地下载 arXiv 版本。它会去请求 arXiv 的 abs 页面，提取 Meta 数据，
-        检查论文是否已经有了正式发表的 DOI 或已知的期刊会议记录。
-        如果有，它会优先将请求“重定向”回官方会议链路或 DOI 回退链；如果失败，最后才老老实实下载 arXiv 预印本。
-        """
+        """arXiv 主链：S2(arXiv ID) -> DOI/官方渠道 -> arXiv PDF 兜底。"""
         title = fallback_title
         year = fallback_year
         venue = fallback_venue
         detail = ""
+        trace = [f"arxiv_detail: id={arxiv_id}"]
 
-        try:
-            response = self.request(
-                "GET",
-                f"https://arxiv.org/abs/{arxiv_id}",
-                accept="text/html,application/xhtml+xml,*/*;q=0.8",
-            )
-            # 先读 arXiv abs 页元数据，把 title/year/venue/doi 尽量补全。
-            metadata = extract_html_metadata(base_url=str(response.url), text=response.text)
-            title = metadata.get("title") or title
-            year = metadata.get("year") or year
-            venue = metadata.get("venue") or venue
-
-            # arXiv 页面如果已经暴露 venue/year，优先回到官方 proceedings 通道。
-            official = self.resolve_official_venue_pdf(title=title, year=year, venue=venue)
-            if official:
-                official.method = f"arxiv_official->{official.method}"
-                return official
-
-            doi = metadata.get("doi", "")
+        # 1) 先通过 arXiv ID 查询 S2 元信息。
+        s2_data = self.query_semantic_scholar_paper_by_arxiv_id(arxiv_id)
+        if s2_data:
+            external_ids = s2_data.get("externalIds") or {}
+            title = s2_data.get("title") or title
+            year = str(s2_data.get("year") or year or "")
+            venue = s2_data.get("venue") or venue
+            doi = external_ids.get("DOI") or ""
             if is_arxiv_doi(doi):
                 doi = ""
+            trace.append(
+                (
+                    "arxiv_step: s2_detail -> hit "
+                    f"(year={year or '-'}, venue={venue or '-'}, doi={doi or '-'})"
+                )
+            )
+
+            official = self.resolve_official_venue_pdf(
+                title=title,
+                year=year,
+                venue=venue,
+            )
+            if official:
+                official.method = f"arxiv_s2_official->{official.method}"
+                official.probe_trace = [*trace, *official.probe_trace]
+                return official
+
+            # 2) 若 S2 给出 DOI，则正式发表版本后续流程同 DOI 主链。
             if doi:
-                # 有正式发表 DOI 时，把后续解析权交回 DOI 回退链。
                 resolved = self.resolve_from_doi(
                     doi=doi,
                     fallback_title=title,
                     fallback_year=year,
                     fallback_venue=venue,
                 )
-                if resolved.status == "resolved":
-                    resolved.method = f"arxiv_published->{resolved.method}"
+                if resolved.status == "resolved" and resolved.pdf_url:
+                    resolved.method = f"arxiv_s2_published->{resolved.method}"
+                    resolved.probe_trace = [*trace, *resolved.probe_trace]
                     return resolved
-                detail = f"found DOI {doi}, but no open published PDF was available"
-            elif title:
-                # 没有 DOI 时，只能靠标题反查是否已有正式发表记录。
-                published = self.lookup_published_title_candidate(
-                    title,
-                    fallback_year=year,
-                )
-                if published and is_published_candidate(published):
-                    if published.get("doi"):
-                        resolved = self.resolve_from_doi(
-                            doi=published["doi"],
-                            fallback_title=published.get("title", "") or title,
-                            fallback_year=published.get("year", "") or year,
-                            fallback_venue=published.get("venue", "") or venue,
-                        )
-                        if resolved.status == "resolved":
-                            resolved.method = f"arxiv_title_published->{resolved.method}"
-                            return resolved
-                        detail = (
-                            f"found published DOI {published['doi']}, "
-                            "but no open published PDF was available"
-                        )
-                    else:
-                        detail = "found a published record, but could not resolve its DOI"
-        except Exception as exc:  # noqa: BLE001
-            detail = f"arXiv metadata lookup failed, falling back to arXiv PDF: {exc}"
+                detail = f"found published DOI {doi}, but no open published PDF was available"
+                trace.append("arxiv_step: doi_flow -> no_open_pdf")
 
-        # 只有正式发表版找不到开放 PDF 时，才真正退回 arXiv 预印本。
+        if not s2_data:
+            # 若 S2 没命中，再回退到 arXiv abs 页补元信息。
+            try:
+                response = self.request(
+                    "GET",
+                    f"https://arxiv.org/abs/{arxiv_id}",
+                    accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                )
+                metadata = extract_html_metadata(base_url=str(response.url), text=response.text)
+                title = metadata.get("title") or title
+                year = metadata.get("year") or year
+                venue = metadata.get("venue") or venue
+                doi = metadata.get("doi", "")
+                if is_arxiv_doi(doi):
+                    doi = ""
+                trace.append(
+                    (
+                        "arxiv_step: arxiv_abs_fallback -> hit "
+                        f"(year={year or '-'}, venue={venue or '-'}, doi={doi or '-'})"
+                    )
+                )
+                official = self.resolve_official_venue_pdf(
+                    title=title,
+                    year=year,
+                    venue=venue,
+                )
+                if official:
+                    official.method = f"arxiv_abs_official->{official.method}"
+                    official.probe_trace = [*trace, *official.probe_trace]
+                    return official
+                if doi:
+                    resolved = self.resolve_from_doi(
+                        doi=doi,
+                        fallback_title=title,
+                        fallback_year=year,
+                        fallback_venue=venue,
+                    )
+                    if resolved.status == "resolved" and resolved.pdf_url:
+                        resolved.method = f"arxiv_abs_published->{resolved.method}"
+                        resolved.probe_trace = [*trace, *resolved.probe_trace]
+                        return resolved
+                    detail = f"found DOI {doi}, but no open published PDF was available"
+            except Exception as exc:  # noqa: BLE001
+                detail = f"arXiv metadata lookup failed, falling back to arXiv PDF: {exc}"
+                trace.append(f"arxiv_step: arxiv_abs_fallback -> error={exc}")
+
+        # 3) 正式发表版本不可用时，最终使用 arXiv PDF 兜底。
         return Resolution(
             status="resolved",
             method="arxiv_fallback",
@@ -137,6 +162,10 @@ class ArxivResolutionMixin:
             venue=venue,
             source="arxiv",
             detail=detail,
+            probe_trace=[
+                *trace,
+                f"arxiv_step: final_fallback -> https://arxiv.org/pdf/{arxiv_id}.pdf",
+            ],
         )
 
     def resolve_official_venue_pdf(
