@@ -1,8 +1,9 @@
----
-updated: 2026-04-20 12:00:00
----
-
 # 📄 gPaper
+
+[![Version](https://img.shields.io/badge/version-0.1.0-blue?style=flat-square)](pyproject.toml)
+[![GitHub last commit](https://img.shields.io/github/last-commit/WMGray/getPaper?style=flat-square)](https://github.com/WMGray/getPaper/commits/main)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](pyproject.toml)
 
 `gPaper` 是一款专为学术研究人员设计的、高可用性的单篇论文 PDF 自动获取工具。
 
@@ -134,6 +135,4 @@ python -m gpaper --name "Mask R-CNN" --year 2017 --venue ICCV
 
 ```bash
 gpaper --name "Mask R-CNN" --year 2017 --venue ICCV
-```
-
 ```
