@@ -3,15 +3,40 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "extract-refs"
+name = "gPaper"
 version = "0.1.0"
-description = "根据 URL、DOI 或标题解析并下载单篇论文 PDF"
+description = "Resolve a paper from a URL, DOI, or title and download the best available PDF."
 readme = "README.md"
 requires-python = ">=3.11"
+license = {text = "MIT"}
 dependencies = [
   "requests>=2.31.0",
   "lxml>=5.0.0",
 ]
+keywords = ["paper", "pdf", "doi", "arxiv", "research"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering",
+  "Topic :: Utilities",
+]
+
+[project.scripts]
+gpaper = "gpaper.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/WMGray/getPaper"
+Repository = "https://github.com/WMGray/getPaper"
 
 [tool.setuptools]
-py-modules = ["main", "config", "paper_core", "paper_resolver"]
+package-dir = {"" = "src"}
+license-files = ["LICENSE"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["gpaper*"]

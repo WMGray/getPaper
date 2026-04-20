@@ -8,6 +8,10 @@ __pycache__/
 venv/
 env/
 .env
+build/
+dist/
+dist_tmp/
+*.egg-info/
 
 data/
 downloads/
