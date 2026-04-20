@@ -38,52 +38,126 @@ BLOCKED_DOMAINS = (
     "z-lib.",
 )
 LOW_CONFIDENCE_DOI_PREFIXES = ("10.65215/",)
-# 这里统一覆盖常见会议缩写与抓取时更常出现的 venue 全称/变体，
-# 这样 metadata 即使是 full name，也能顺利打通官方下载渠道。
-VENUE_PATTERNS = {
-    r"\bcvpr\b": "CVPR",
-    r"\b(?:ieee(?:\s+cvf)?\s+)?(?:conference on computer vision and pattern recognition|computer vision and pattern recognition conference)\b": "CVPR",
-    r"\biccv\b": "ICCV",
-    r"\b(?:ieee(?:\s+cvf)?\s+)?international conference on computer vision\b": "ICCV",
-    r"\beccv\b": "ECCV",
-    r"\beuropean conference on computer vision\b": "ECCV",
-    r"\bwacv\b": "WACV",
-    r"\b(?:ieee(?:\s+cvf)?\s+)?(?:winter conference on applications of computer vision|workshop winter conference on applications of computer vision)\b": "WACV",
-    r"\bneurips\b": "NeurIPS",
-    r"\bnips\b": "NeurIPS",
-    r"\b(?:conference on neural information processing systems|neural information processing systems)\b": "NeurIPS",
-    r"\bacl\b": "ACL",
-    r"\bannual meeting of the association for computational linguistics\b": "ACL",
-    r"\bemnlp\b": "EMNLP",
-    r"\bempirical methods in natural language processing\b": "EMNLP",
-    r"\bnaacl\b": "NAACL",
-    r"\bnorth american chapter of the association for computational linguistics\b": "NAACL",
-    r"\beacl\b": "EACL",
-    r"\beuropean chapter of the association for computational linguistics\b": "EACL",
-    r"\bcoling\b": "COLING",
-    r"\binternational conference on computational linguistics\b": "COLING",
-    r"\btacl\b": "TACL",
-    r"\btransactions of the association for computational linguistics\b": "TACL",
-    r"\biclr\b": "ICLR",
-    r"\binternational conference on learning representations\b": "ICLR",
-    r"\btmlr\b": "TMLR",
-    r"\btransactions on machine learning research\b": "TMLR",
-    r"\bacm multimedia\b": "ACMMM",
-    r"\bacmmm\b": "ACMMM",
-    r"\bicml\b": "ICML",
-    r"\binternational conference on machine learning\b": "ICML",
-    r"\baistats\b": "AISTATS",
-    r"\b(?:international conference on artificial intelligence and statistics|artificial intelligence and statistics)\b": "AISTATS",
-    r"\bcorl\b": "CoRL",
-    r"\bconference on robot learning\b": "CoRL",
-    r"\buai\b": "UAI",
-    r"\b(?:conference on uncertainty in artificial intelligence|uncertainty in artificial intelligence)\b": "UAI",
-    r"\bcolt\b": "COLT",
-    r"\bconference on learning theory\b": "COLT",
-    r"\baaai\b": "AAAI",
-    r"\b(?:proceedings of the )?aaai conference on artificial intelligence\b": "AAAI",
-    r"\bijcai\b": "IJCAI",
-    r"\binternational joint conference on artificial intelligence\b": "IJCAI",
+VENUE_ALIASES: dict[str, tuple[str, ...]] = {
+    "CVPR": (
+        "cvpr",
+        "conference on computer vision and pattern recognition",
+        "computer vision and pattern recognition conference",
+        "computer vision and pattern recognition",
+    ),
+    "ICCV": (
+        "iccv",
+        "international conference on computer vision",
+    ),
+    "ECCV": (
+        "eccv",
+        "european conference on computer vision",
+    ),
+    "WACV": (
+        "wacv",
+        "winter conference on applications of computer vision",
+        "workshop winter conference on applications of computer vision",
+    ),
+    "NeurIPS": (
+        "neurips",
+        "nips",
+        "conference on neural information processing systems",
+        "neural information processing systems",
+        "advances in neural information processing systems",
+    ),
+    "ACL": (
+        "acl",
+        "annual meeting of the association for computational linguistics",
+        "findings of acl",
+        "findings of the association for computational linguistics",
+    ),
+    "EMNLP": (
+        "emnlp",
+        "empirical methods in natural language processing",
+        "findings of emnlp",
+    ),
+    "NAACL": (
+        "naacl",
+        "north american chapter of the association for computational linguistics",
+    ),
+    "EACL": (
+        "eacl",
+        "european chapter of the association for computational linguistics",
+    ),
+    "COLING": (
+        "coling",
+        "international conference on computational linguistics",
+    ),
+    "TACL": (
+        "tacl",
+        "transactions of the association for computational linguistics",
+    ),
+    "ICLR": (
+        "iclr",
+        "international conference on learning representations",
+    ),
+    "TMLR": (
+        "tmlr",
+        "transactions on machine learning research",
+    ),
+    "ACMMM": (
+        "acmmm",
+        "acm multimedia",
+    ),
+    "ICML": (
+        "icml",
+        "international conference on machine learning",
+    ),
+    "AISTATS": (
+        "aistats",
+        "international conference on artificial intelligence and statistics",
+        "artificial intelligence and statistics",
+    ),
+    "CoRL": (
+        "corl",
+        "conference on robot learning",
+    ),
+    "UAI": (
+        "uai",
+        "conference on uncertainty in artificial intelligence",
+        "uncertainty in artificial intelligence",
+    ),
+    "COLT": (
+        "colt",
+        "conference on learning theory",
+    ),
+    "AAAI": (
+        "aaai",
+        "aaai conference on artificial intelligence",
+    ),
+    "IJCAI": (
+        "ijcai",
+        "international joint conference on artificial intelligence",
+    ),
+}
+
+VENUE_SOURCE_FAMILIES = {
+    "CVPR": "cvf",
+    "ICCV": "cvf",
+    "ECCV": "cvf",
+    "WACV": "cvf",
+    "NeurIPS": "neurips",
+    "ACL": "acl",
+    "EMNLP": "acl",
+    "NAACL": "acl",
+    "EACL": "acl",
+    "COLING": "acl",
+    "TACL": "acl",
+    "ICLR": "openreview",
+    "TMLR": "openreview",
+    "ICML": "pmlr",
+    "AISTATS": "pmlr",
+    "CoRL": "pmlr",
+    "UAI": "pmlr",
+    "COLT": "pmlr",
+    "AAAI": "aaai",
+    "IJCAI": "ijcai",
+    "ACMMM": "acm",
 }
 
 ERROR_NONE = ""
@@ -251,12 +325,39 @@ def extract_year(text: str) -> str:
     return match.group(0) if match else ""
 
 
+def normalize_venue_text(text: str) -> str:
+    """统一标准化 venue 文本：转小写、去年份、常见分隔符转空格。"""
+    normalized = (text or "").lower()
+    normalized = re.sub(r"\b(19|20)\d{2}\b", " ", normalized)
+    normalized = re.sub(r"[/\\\-&:()]+", " ", normalized)
+    normalized = re.sub(r"\bproceedings of the\b", " ", normalized)
+    normalized = re.sub(r"\bieee\s*/?\s*cvf\b", "ieee cvf", normalized)
+    normalized = re.sub(r"\bworkshop\s+winter\b", "winter", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
 def normalize_venue_hint(text: str) -> str:
-    # 先把 `/:-,()` 这类分隔符统一压成空格，降低 full name 变体的匹配难度。
-    normalized = re.sub(r"[^a-zA-Z0-9]+", " ", text or "").strip()
-    for pattern, code in VENUE_PATTERNS.items():
-        if re.search(pattern, normalized, re.I):
+    normalized = normalize_venue_text(text)
+    for code, aliases in VENUE_ALIASES.items():
+        if any(alias in normalized for alias in aliases):
             return code
+    return ""
+
+
+def venue_code_to_source_family(code: str) -> str:
+    return VENUE_SOURCE_FAMILIES.get(code, "")
+
+
+def infer_venue_hint_from_doi(doi: str) -> str:
+    """从 DOI 字符串里补会议 hint，兜底官方渠道匹配。"""
+    lowered = normalize_doi_url(doi).lower()
+    if "wacv" in lowered:
+        return "WACV"
+    if "cvpr" in lowered:
+        return "CVPR"
+    if "iccv" in lowered:
+        return "ICCV"
     return ""
 
 

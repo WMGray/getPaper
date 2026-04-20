@@ -5,7 +5,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .common import Record, sleep_for_rate_limit, sleep_with_backoff
+from .common import (
+    ERROR_ALL_FALLBACKS_EXHAUSTED,
+    ERROR_NONE,
+    Record,
+    extract_doi,
+    sleep_for_rate_limit,
+    sleep_with_backoff,
+)
 from .downloader import Downloader
 from .resolver_support import (
     ERROR_RESOLVE_RATE_LIMITED,

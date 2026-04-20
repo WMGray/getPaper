@@ -14,6 +14,7 @@ updated: 2026-04-20 12:00:00
 - **智能降级与回退 (Fallback)**：优先尝试 CVPR、NeurIPS、ACL 等顶会的官方正式公开版；若遇阻，依次回退至公开学术索引（Semantic Scholar, OpenAlex 等）、DOI 落地页解析，最后兜底至 arXiv 预印本。
 - **S2 双检索与 PDF 兜底**：接入 Semantic Scholar 时，同时支持 `DOI` 精确检索与 `Title` 模糊检索；若 S2 暴露 `openAccessPdf` 或 `reader` 入口，程序会自行探测候选链接并通过 `%PDF-` 魔数校验后再下载。
 - **Probe Trace 输出**：终端摘要会打印完整探针链路，包括输入归一化、S2 detail、S2 bulk search、候选 PDF probe 与最终 PDF probe。
+- **Venue 标准化与官方下载路由**：会先统一标准化 `venue`（转小写、去年份、清洗 `/ - & : ()` 等分隔符），再映射到统一会议 code 与 source family，保证全称/缩写都能打通官方渠道。
 - **严格的内容校验**：底层执行严格的 `%PDF-` 文件头签名校验，彻底杜绝将需登录的 HTML 拦截页或错误信息保存为失效 PDF。
 - **自适应反爬与限流处理**：内置 HTTP 429 智能退避重试机制，复用 Session 连接池与一致的浏览器指纹，大幅提升解析与下载成功率。
 
@@ -37,6 +38,8 @@ updated: 2026-04-20 12:00:00
 4. 若 S2 结果带有 `arXiv ID`，则回退到 arXiv PDF
 5. 若都失败，返回“已识别论文，但无可公开下载 PDF”
 
+> 对于 `DOI` 中直接包含会议缩写的情况（如 `CVPR`、`ICCV`、`WACV`），程序也会自动补一个 `venue hint`，作为官方渠道匹配的兜底。
+
 ### 3. arXiv URL 主链
 对于 `arXiv URL`，当前流程是：
 1. 先解析出 `arXiv ID`
@@ -47,7 +50,7 @@ updated: 2026-04-20 12:00:00
 
 ### 4. Title / PDF URL 主链
 *   **Title**：优先使用 **Semantic Scholar bulk search**，按 `标题`、`标题+年份`、`标题+venue`、`openAccessPdf=true` 组合查询，再在本地按标题相似度、年份、venue、DOI 重排；选中最佳候选后复用 DOI 主链
-*   **PDF URL**：先直接下载 PDF，再尽量从 URL / landing page 中抽取 `DOI`、`arXiv`、`title` 线索补全元信息
+*   **PDF URL**：先从 URL 中抽取 `DOI`、`venue`、`year`、文件名 title 线索，通过 S2 补全元信息后再下载；若补全失败，仍保留原始 PDF 直链继续下载
 
 ### 5. 核心下载与文件头校验 (Downloader & Validation)
 任何一条链路发现的“候选 PDF 链接”，在最终落盘前都必须经过严苛的体检：
@@ -133,22 +136,4 @@ python -m gpaper --name "Mask R-CNN" --year 2017 --venue ICCV
 gpaper --name "Mask R-CNN" --year 2017 --venue ICCV
 ```
 
-> **💡 提示**：提供 `--year` 和 `--venue` 等补充信息，可以大幅提高模糊搜索的准确率和回退命中率，并有助于生成更规范的 PDF 文件名。
-
-**典型输出示例：**
-```text
-[gpaper] 论文解析结果
-
-输入(url)     : https://arxiv.org/abs/2503.00986
-标题          : Modeling Fine-Grained Hand-Object Dynamics for Egocentric Video Representation Learning
-DOI           : -
-年份          : 2025
-期刊/会议     : ICLR
-元数据来源     : semantic_scholar_title
-置信度        : medium
-
-状态          : 可直接下载
-原因          : 已补全发表信息，当前返回可公开下载的 arXiv 版本
-错误码        : -
-下载链接      : https://arxiv.org/pdf/2503.00986.pdf
 ```

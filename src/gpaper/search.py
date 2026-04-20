@@ -16,6 +16,7 @@ from .common import (
     extract_crossref_year,
     first_non_empty,
     first_or_empty,
+    infer_venue_hint_from_doi,
     is_http_url,
     is_low_confidence_doi,
     normalize_doi_url,
@@ -74,7 +75,7 @@ class DoiResolutionMixin:
         external_ids = s2_data.get("externalIds") or {}
         title = s2_data.get("title") or fallback_title
         year = str(s2_data.get("year") or fallback_year or "")
-        venue = s2_data.get("venue") or fallback_venue
+        venue = s2_data.get("venue") or fallback_venue or infer_venue_hint_from_doi(doi)
         resolved_doi = external_ids.get("DOI") or doi
         open_pdf = ((s2_data.get("openAccessPdf") or {}).get("url")) or ""
         arxiv_id = external_ids.get("ArXiv") or ""

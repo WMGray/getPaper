@@ -81,6 +81,35 @@ class ResolveRow:
 
 class ResolverSupportMixin:
     @staticmethod
+    def finalize_error_code(
+        *,
+        status: str,
+        error_code: str,
+        resolved: Resolution,
+        detail: str,
+    ) -> str:
+        """统一兜底 error_code，避免个别分支漏传导致输出为空。"""
+        if error_code:
+            return error_code
+        if status == STATUS_READY:
+            return ERROR_NONE
+        if resolved.error_code:
+            return resolved.error_code
+
+        detail_text = (detail or "").lower()
+        if status == STATUS_RATE_LIMITED or "rate limit" in detail_text or "429" in detail_text:
+            return ERROR_RESOLVE_RATE_LIMITED
+        if "authentication required" in detail_text:
+            return ERROR_PDF_PROBE_AUTH_REQUIRED
+        if "forbidden" in detail_text:
+            return ERROR_PDF_PROBE_FORBIDDEN
+        if "blocked" in detail_text:
+            return ERROR_PDF_PROBE_BLOCKED
+        if "not a pdf" in detail_text:
+            return ERROR_PDF_PROBE_NOT_PDF
+        return ERROR_ALL_FALLBACKS_EXHAUSTED
+
+    @staticmethod
     def append_probe_trace(
         resolved: Resolution,
         *steps: str,
@@ -247,6 +276,12 @@ class ResolverSupportMixin:
         metadata_source: str,
         metadata_confidence: str,
     ) -> ResolveRow:
+        final_error_code = self.finalize_error_code(
+            status=status,
+            error_code=error_code,
+            resolved=resolved,
+            detail=detail,
+        )
         filename = build_output_filename(
             record,
             Resolution(
@@ -260,7 +295,7 @@ class ResolverSupportMixin:
                 venue=venue,
                 source=resolved.source,
                 detail=detail,
-                error_code=error_code,
+                error_code=final_error_code,
             ),
         )
         return ResolveRow(
@@ -279,7 +314,7 @@ class ResolverSupportMixin:
             http_status=http_status,
             content_type=content_type,
             detail=detail,
-            error_code=error_code,
+            error_code=final_error_code,
             metadata_source=metadata_source,
             metadata_confidence=metadata_confidence,
             suggested_filename=filename,

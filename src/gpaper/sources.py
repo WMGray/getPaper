@@ -17,6 +17,7 @@ from .common import (
     normalize_venue_hint,
     title_similarity,
     unique_keep_order,
+    venue_code_to_source_family,
 )
 
 
@@ -178,31 +179,32 @@ class ArxivResolutionMixin:
         venue_code = normalize_venue_hint(venue)
         if not title or not venue_code:
             return None
-        # 根据会议/期刊来源分发到对应官网解析器，命中率通常高于通用搜索。
-        if venue_code in {"CVPR", "ICCV", "ECCV", "WACV"} and year:
+        # 先把 venue code 映射到 source family，再分发到对应官网解析器。
+        source_family = venue_code_to_source_family(venue_code)
+        if source_family == "cvf" and year:
             return self.resolve_cvf_official_pdf(
                 title=title,
                 year=year,
                 venue_code=venue_code,
             )
-        if venue_code == "NeurIPS":
+        if source_family == "neurips":
             return self.resolve_neurips_official_pdf(title=title, year=year)
         if venue_code == "ACMMM":
             # ACMMM 目前没有稳定官网解析器，留给通用搜索链处理。
             return None
-        if venue_code in {"ACL", "EMNLP", "NAACL", "EACL", "COLING", "TACL"}:
+        if source_family == "acl":
             return self.resolve_acl_anthology_pdf(title=title)
-        if venue_code in {"ICLR", "TMLR"}:
+        if source_family == "openreview":
             return self.resolve_openreview_pdf(title=title)
-        if venue_code in {"ICML", "AISTATS", "CoRL", "UAI", "COLT"}:
+        if source_family == "pmlr":
             return self.resolve_pmlr_official_pdf(
                 title=title,
                 year=year,
                 venue_code=venue_code,
             )
-        if venue_code == "AAAI":
+        if source_family == "aaai":
             return self.resolve_aaai_official_pdf(title=title, year=year)
-        if venue_code == "IJCAI":
+        if source_family == "ijcai":
             return self.resolve_ijcai_official_pdf(title=title, year=year)
         return None
 

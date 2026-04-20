@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -33,6 +34,8 @@ from .common import (
     is_probable_pdf_url,
     is_semanticscholar_url,
     is_url,
+    normalize_venue_hint,
+    pick_best_title_candidate,
     pick_user_agent,
     sleep_for_rate_limit as pause_for_rate_limit,
     sleep_with_backoff,
@@ -64,6 +67,12 @@ def detect_input_kind(raw: str, doi: str, arxiv_id: str) -> str:
     if is_url(raw):
         return "url"
     return "title"
+
+
+DIRECT_PDF_VENUE_TOKEN_RE = re.compile(
+    r"\b(CVPR|ICCV|ECCV|WACV|AAAI|IJCAI|ICLR|ICML|EMNLP|ACL|NAACL|EACL|COLING|TMLR|AISTATS|UAI|COLT|CORL|NEURIPS|NIPS)\b",
+    re.I,
+)
 
 
 class Downloader(
@@ -142,6 +151,183 @@ class Downloader(
         host = urlparse(url).netloc.lower()
         return any(blocked in host for blocked in BLOCKED_DOMAINS)
 
+    def infer_direct_pdf_url_clues(
+        self,
+        url: str,
+        record: Record,
+    ) -> tuple[str, str, str]:
+        """从 PDF URL 中尽量提取 title/year/venue 线索，供后续 S2 补元数据。"""
+        parsed = urlparse(url)
+        decoded_path = unquote(parsed.path)
+
+        venue_guess = record.venue
+        year_guess = record.year
+        title_guess = record.title
+
+        # CVF/OpenAccess 这类链接通常会把 venue/year 放在目录层级中。
+        path_match = re.search(
+            r"/content(?:_[^/]+)?/(?P<venue>[A-Za-z]+)(?P<year>20\d{2})/",
+            decoded_path,
+            re.I,
+        )
+        if path_match:
+            venue_guess = venue_guess or normalize_venue_hint(path_match.group("venue"))
+            year_guess = year_guess or path_match.group("year")
+
+        filename = Path(decoded_path).name
+        stem = re.sub(r"\.pdf$", "", filename, flags=re.I)
+        stem_parts = [part for part in stem.split("_") if part]
+        if not stem_parts:
+            return title_guess, year_guess, venue_guess
+
+        if not venue_guess:
+            for part in reversed(stem_parts):
+                venue_code = normalize_venue_hint(part)
+                if venue_code:
+                    venue_guess = venue_code
+                    break
+
+        if not year_guess:
+            for part in reversed(stem_parts):
+                if re.fullmatch(r"(19|20)\d{2}", part):
+                    year_guess = part
+                    break
+
+        if title_guess:
+            return title_guess, year_guess, venue_guess
+
+        title_end = len(stem_parts)
+        if venue_guess:
+            for index, part in enumerate(stem_parts):
+                if normalize_venue_hint(part) == venue_guess:
+                    title_end = index
+                    break
+        elif year_guess:
+            for index, part in enumerate(stem_parts):
+                if part == year_guess:
+                    title_end = index
+                    break
+
+        title_start = 0
+        # CVF/AAAI 论文 PDF 文件名常见前缀是作者姓，尽量去掉第一段作者前缀。
+        if title_end - title_start >= 3:
+            title_start = 1
+
+        title_tokens = stem_parts[title_start:title_end]
+        if not title_tokens:
+            title_tokens = stem_parts[:title_end]
+
+        title_guess = re.sub(
+            r"\s+",
+            " ",
+            " ".join(token.replace("-", " ") for token in title_tokens),
+        ).strip()
+        return title_guess, year_guess, venue_guess
+
+    def enrich_direct_pdf_resolution(
+        self,
+        *,
+        url: str,
+        record: Record,
+    ) -> Resolution:
+        """PDF 直链先走 S2 补元数据，再交给下载阶段落盘。"""
+        resolution = Resolution(
+            status="resolved",
+            method="direct_pdf_url",
+            pdf_url=url,
+            title=record.title,
+            year=record.year,
+            venue=record.venue,
+            source="input",
+            probe_trace=["input_direct_pdf: accepted probable PDF URL"],
+        )
+
+        doi = extract_doi(url)
+        if doi:
+            s2_data = self.query_semantic_scholar_paper_by_id(
+                f"DOI:{normalize_doi_url(doi)}"
+            )
+            if s2_data:
+                candidate = self.build_s2_candidate(s2_data)
+                resolution.title = candidate.get("title", "") or resolution.title
+                resolution.year = candidate.get("year", "") or resolution.year
+                resolution.venue = candidate.get("venue", "") or resolution.venue
+                resolution.doi = candidate.get("doi", "") or doi
+                resolution.landing_url = (
+                    candidate.get("landing_url", "") or resolution.landing_url
+                )
+                resolution.probe_trace.extend(
+                    [
+                        "direct_pdf_s2_doi: hit",
+                        (
+                            "direct_pdf_metadata: "
+                            f"title={resolution.title or '-'}, "
+                            f"year={resolution.year or '-'}, "
+                            f"venue={resolution.venue or '-'}, "
+                            f"doi={resolution.doi or '-'}"
+                        ),
+                    ]
+                )
+                return resolution
+            resolution.probe_trace.append("direct_pdf_s2_doi: miss")
+
+        title_guess, year_guess, venue_guess = self.infer_direct_pdf_url_clues(url, record)
+        resolution.title = resolution.title or title_guess
+        resolution.year = resolution.year or year_guess
+        resolution.venue = resolution.venue or venue_guess
+        resolution.probe_trace.append(
+            (
+                "direct_pdf_clues: "
+                f"title={resolution.title or '-'}, "
+                f"year={resolution.year or '-'}, "
+                f"venue={resolution.venue or '-'}"
+            )
+        )
+
+        if not resolution.title:
+            return resolution
+
+        candidates, bulk_trace = self.query_s2_title_candidates_bulk(
+            title_query=resolution.title,
+            fallback_year=resolution.year,
+            fallback_venue=resolution.venue,
+        )
+        best = pick_best_title_candidate(
+            resolution.title,
+            candidates,
+            fallback_year=resolution.year,
+            fallback_venue=resolution.venue,
+        )
+        resolution.probe_trace.extend(bulk_trace)
+        if not best:
+            resolution.probe_trace.append("direct_pdf_s2_title: miss")
+            return resolution
+
+        resolution.title = best.get("title", "") or resolution.title
+        resolution.year = best.get("year", "") or resolution.year
+        resolution.venue = best.get("venue", "") or resolution.venue
+        resolution.doi = best.get("doi", "") or resolution.doi
+        resolution.landing_url = best.get("landing_url", "") or resolution.landing_url
+        resolution.probe_trace.extend(
+            [
+                (
+                    "direct_pdf_s2_title: best="
+                    f"{best.get('query_label', '-')}, "
+                    f"year={best.get('year', '-')}, "
+                    f"venue={best.get('venue', '-')}, "
+                    f"doi={best.get('doi', '-')}"
+                ),
+                (
+                    "direct_pdf_metadata: "
+                    f"title={resolution.title or '-'}, "
+                    f"year={resolution.year or '-'}, "
+                    f"venue={resolution.venue or '-'}, "
+                    f"doi={resolution.doi or '-'}"
+                ),
+            ]
+        )
+        return resolution
+
     def resolve_record(self, record: Record) -> Resolution:
         """
         【多级回退策略核心】：负责分发单条输入记录，返回最可能的 PDF 候选。
@@ -177,17 +363,9 @@ class Downloader(
 
         # 阶段 2：已经是明确的 PDF 直链时，直接返回，避免额外解析。
         if is_probable_pdf_url(raw):
-            # 这里不立即下载，只是先把解析结果标成“已找到 PDF 候选”。
-            return with_base_trace(Resolution(
-                status="resolved",
-                method="direct_pdf_url",
-                pdf_url=raw,
-                title=record.title,
-                year=record.year,
-                venue=record.venue,
-                source="input",
-                probe_trace=["input_direct_pdf: accepted probable PDF URL"],
-            ))
+            return with_base_trace(
+                self.enrich_direct_pdf_resolution(url=raw, record=record)
+            )
 
         if doi:
             return with_base_trace(self.resolve_from_doi(
