@@ -10,8 +10,10 @@ env/
 .env
 build/
 dist/
+dist_pypi/
 dist_tmp/
 *.egg-info/
+.tmp_build/
 
 data/
 downloads/

@@ -1,6 +1,6 @@
 # 📄 gPaper
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue?style=flat-square)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue?style=flat-square)](pyproject.toml)
 [![GitHub last commit](https://img.shields.io/github/last-commit/WMGray/getPaper?style=flat-square)](https://github.com/WMGray/getPaper/commits/main)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](pyproject.toml)
