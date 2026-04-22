@@ -20,6 +20,9 @@ from .common import (
     venue_code_to_source_family,
 )
 
+ACL_PAPER_PATH_RE = re.compile(r"^/\d{4}\.[a-z0-9.-]+\.\d+/?$", re.I)
+AAAI_ARTICLE_VIEW_PATH_RE = re.compile(r"^/index\.php/AAAI/article/view/\d+/?$", re.I)
+
 
 def _pick_best_link(
     tree: html.HtmlElement,
@@ -68,6 +71,10 @@ def _candidate_years_for_venue(*, year: str, venue_code: str) -> list[str]:
             continue
         candidates.append(str(candidate))
     return unique_keep_order(candidates)
+
+
+def _normalize_space(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
 class ArxivResolutionMixin:
@@ -216,7 +223,11 @@ class ArxivResolutionMixin:
             # ACMMM 目前没有稳定官网解析器，留给通用搜索链处理。
             return None
         if source_family == "acl":
-            return self.resolve_acl_anthology_pdf(title=title)
+            return self.resolve_acl_anthology_pdf(
+                title=title,
+                year=year,
+                venue_code=venue_code,
+            )
         if source_family == "openreview":
             return self.resolve_openreview_pdf(title=title)
         if source_family == "pmlr":
@@ -483,32 +494,73 @@ class VenueResolutionMixin:
         self,
         *,
         title: str,
+        year: str,
+        venue_code: str,
     ) -> Resolution | None:
+        def allow_acl_link(href: str, *, require_year: bool) -> bool:
+            path = urlparse(href).path or href
+            lowered_path = path.lower()
+            if not ACL_PAPER_PATH_RE.fullmatch(path):
+                return False
+            if require_year and year and not lowered_path.startswith(f"/{year}."):
+                return False
+            return venue_code.lower() in lowered_path
+
         search_url = "https://aclanthology.org/search/"
-        try:
-            response = self.request(
-                "GET",
-                search_url,
-                params={"q": title},
-                accept="text/html,application/xhtml+xml,*/*;q=0.8",
+        candidate_pages = [
+            f"https://aclanthology.org/events/{venue_code.lower()}-{candidate_year}/"
+            for candidate_year in _candidate_years_for_venue(
+                year=year,
+                venue_code=venue_code,
             )
-            tree = html.fromstring(response.text)
-        except Exception:
-            return None
+        ]
+        candidate_pages.append(f"https://aclanthology.org/venues/{venue_code.lower()}/")
+        candidate_pages.append(search_url)
 
-        best_match = _pick_best_link(tree, base_url=search_url, title=title)
-        if not best_match:
-            return None
+        for page_url in unique_keep_order(candidate_pages):
+            try:
+                params = {"q": title} if page_url == search_url else None
+                response = self.request(
+                    "GET",
+                    page_url,
+                    params=params,
+                    accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                )
+                tree = html.fromstring(response.text)
+            except Exception:
+                continue
 
-        landing_url = best_match[1]
-        return Resolution(
-            status="resolved",
-            method="official_acl",
-            pdf_url=landing_url.rstrip("/") + ".pdf",
-            landing_url=landing_url,
-            title=title,
-            source="acl_anthology",
-        )
+            require_year = "/events/" in page_url
+            best_match = _pick_best_link(
+                tree,
+                base_url=str(response.url),
+                title=title,
+                allow_link=lambda href, _text: allow_acl_link(
+                    href,
+                    require_year=require_year,
+                ),
+            )
+            if not best_match and page_url == search_url:
+                best_match = _pick_best_link(
+                    tree,
+                    base_url=str(response.url),
+                    title=title,
+                )
+            if not best_match:
+                continue
+
+            landing_url = best_match[1]
+            return Resolution(
+                status="resolved",
+                method="official_acl",
+                pdf_url=landing_url.rstrip("/") + ".pdf",
+                landing_url=landing_url,
+                title=title,
+                year=year,
+                venue=venue_code,
+                source="acl_anthology",
+            )
+        return None
 
     def resolve_openreview_pdf(
         self,
@@ -634,6 +686,53 @@ class VenueResolutionMixin:
             title=title,
             allow_link=lambda href, _: "/article/view/" in href,
         )
+        if not best_match:
+            archive_url = "https://ojs.aaai.org/index.php/AAAI/issue/archive"
+            try:
+                archive_response = self.request(
+                    "GET",
+                    archive_url,
+                    accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                )
+                archive_tree = html.fromstring(archive_response.text)
+            except Exception:
+                return None
+
+            matched_issue_urls: list[str] = []
+            fallback_issue_urls: list[str] = []
+            year_token = f"AAAI-{year[-2:]}" if year and len(year) == 4 else ""
+            for node in archive_tree.xpath("//a[contains(@href, '/issue/view/')]"):
+                href = (node.get("href") or "").strip()
+                text_value = _normalize_space(" ".join(node.xpath(".//text()")))
+                if not href or not text_value:
+                    continue
+                issue_url = urljoin(str(archive_response.url), href)
+                fallback_issue_urls.append(issue_url)
+                if year_token and year_token.lower() in text_value.lower():
+                    matched_issue_urls.append(issue_url)
+
+            issue_urls = unique_keep_order(matched_issue_urls or fallback_issue_urls)
+            for issue_url in issue_urls[:16]:
+                try:
+                    issue_response = self.request(
+                        "GET",
+                        issue_url,
+                        accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                    )
+                    issue_tree = html.fromstring(issue_response.text)
+                except Exception:
+                    continue
+
+                best_match = _pick_best_link(
+                    issue_tree,
+                    base_url=str(issue_response.url),
+                    title=title,
+                    allow_link=lambda href, _: bool(
+                        AAAI_ARTICLE_VIEW_PATH_RE.fullmatch(urlparse(href).path or href)
+                    ),
+                )
+                if best_match:
+                    break
         if not best_match:
             return None
 

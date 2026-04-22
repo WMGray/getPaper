@@ -310,6 +310,34 @@ class Resolver(ResolverSupportMixin, ResolverProbeMixin):
                 metadata_confidence=metadata_confidence,
             )
 
+        if probe["status"] == "network_error" and resolved.pdf_url:
+            retry_candidate = self.downloader.pick_first_downloadable_pdf_candidate(
+                [resolved.pdf_url]
+            )
+            if retry_candidate:
+                self.append_probe_trace(
+                    resolved,
+                    f"final_probe_network_retry: hit -> {retry_candidate[1]}",
+                )
+                return self.make_row(
+                    record=record,
+                    title=title,
+                    year=year,
+                    venue=venue,
+                    doi=doi,
+                    resolved=resolved,
+                    output_dir=output_dir,
+                    status=STATUS_READY,
+                    detail=resolved.detail,
+                    error_code=ERROR_NONE,
+                    http_status="200",
+                    content_type="application/pdf",
+                    final_url=retry_candidate[1],
+                    pdf_url=resolved.pdf_url,
+                    metadata_source=metadata_source,
+                    metadata_confidence=metadata_confidence,
+                )
+
         fallback_reason = probe.get("detail") or (
             f"PDF probe failed; HTTP {probe.get('http_status')}"
         )

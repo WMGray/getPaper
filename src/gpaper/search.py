@@ -26,6 +26,9 @@ from .common import (
 )
 from .semantic_scholar import SEMANTIC_SCHOLAR_FIELDS, SemanticScholarResolutionMixin
 
+AAAI_DOI_ARTICLE_ID_RE = re.compile(r"^10\.1609/aaai\.v\d+i\d+\.(\d+)$", re.I)
+
+
 class DoiResolutionMixin:
     def resolve_from_doi(
         self,
@@ -60,6 +63,24 @@ class DoiResolutionMixin:
         # 1) 先用 DOI 直查 Semantic Scholar 详情接口。
         s2_data = self.query_semantic_scholar_paper_by_id(f"DOI:{normalize_doi_url(doi)}")
         if not s2_data:
+            fallback_resolution = self.resolve_doi_without_s2(
+                doi=doi,
+                fallback_title=fallback_title,
+                fallback_year=fallback_year,
+                fallback_venue=fallback_venue,
+                visited_dois=visited_dois,
+                visited_urls=visited_urls,
+            )
+            if fallback_resolution and fallback_resolution.status == "resolved":
+                fallback_resolution.method = (
+                    f"doi_no_s2->{fallback_resolution.method}"
+                )
+                fallback_resolution.probe_trace = [
+                    *trace,
+                    "doi_step: s2_detail -> miss",
+                    *fallback_resolution.probe_trace,
+                ]
+                return fallback_resolution
             return Resolution(
                 status="not_found",
                 method="doi_fallback",
@@ -156,6 +177,89 @@ class DoiResolutionMixin:
                 "doi_step: no_open_pdf -> recognized metadata only",
             ],
         )
+
+    def resolve_doi_without_s2(
+        self,
+        *,
+        doi: str,
+        fallback_title: str = "",
+        fallback_year: str = "",
+        fallback_venue: str = "",
+        visited_dois: set[str] | None = None,
+        visited_urls: set[str] | None = None,
+    ) -> Resolution | None:
+        normalized_doi = normalize_doi_url(doi)
+        venue = fallback_venue or infer_venue_hint_from_doi(doi)
+
+        aaai_resolution = self.resolve_aaai_doi_fallback(
+            doi=normalized_doi,
+            fallback_title=fallback_title,
+            fallback_year=fallback_year,
+            fallback_venue=venue,
+            visited_dois=visited_dois,
+            visited_urls=visited_urls,
+        )
+        if aaai_resolution:
+            return aaai_resolution
+
+        doi_landing_url = f"https://doi.org/{normalized_doi}"
+        landing_resolution = self.resolve_from_landing_page(
+            url=doi_landing_url,
+            fallback_title=fallback_title,
+            fallback_year=fallback_year,
+            fallback_venue=venue,
+            visited_dois=visited_dois,
+            visited_urls=visited_urls,
+        )
+        if landing_resolution.status == "resolved" and landing_resolution.pdf_url:
+            landing_resolution.method = (
+                f"doi_landing->{landing_resolution.method}"
+            )
+            landing_resolution.doi = landing_resolution.doi or normalized_doi
+            landing_resolution.probe_trace = [
+                f"doi_step: doi_landing_fallback -> {doi_landing_url}",
+                *landing_resolution.probe_trace,
+            ]
+            return landing_resolution
+        return None
+
+    def resolve_aaai_doi_fallback(
+        self,
+        *,
+        doi: str,
+        fallback_title: str = "",
+        fallback_year: str = "",
+        fallback_venue: str = "",
+        visited_dois: set[str] | None = None,
+        visited_urls: set[str] | None = None,
+    ) -> Resolution | None:
+        if (fallback_venue or infer_venue_hint_from_doi(doi)) != "AAAI":
+            return None
+
+        article_id_match = AAAI_DOI_ARTICLE_ID_RE.fullmatch(doi)
+        if not article_id_match:
+            return None
+
+        article_id = article_id_match.group(1)
+        landing_url = f"https://ojs.aaai.org/index.php/AAAI/article/view/{article_id}"
+        landing_resolution = self.resolve_from_landing_page(
+            url=landing_url,
+            fallback_title=fallback_title,
+            fallback_year=fallback_year,
+            fallback_venue=fallback_venue or "AAAI",
+            visited_dois=visited_dois,
+            visited_urls=visited_urls,
+        )
+        if landing_resolution.status != "resolved" or not landing_resolution.pdf_url:
+            return None
+
+        landing_resolution.method = f"aaai_article_id->{landing_resolution.method}"
+        landing_resolution.doi = landing_resolution.doi or doi
+        landing_resolution.probe_trace = [
+            f"doi_step: aaai_article_id_fallback -> article_id={article_id}",
+            *landing_resolution.probe_trace,
+        ]
+        return landing_resolution
 
     def build_publisher_pdf_candidates(
         self,

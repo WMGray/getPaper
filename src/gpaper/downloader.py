@@ -549,6 +549,20 @@ class Downloader(
                 source="landing_page_meta",
             )
 
+        official_resolution = self.resolve_official_venue_pdf(
+            title=title,
+            year=year,
+            venue=venue,
+        )
+        if official_resolution:
+            official_resolution.method = (
+                f"landing_official->{official_resolution.method}"
+            )
+            official_resolution.doi = (
+                official_resolution.doi or metadata.get("doi", "")
+            )
+            return official_resolution
+
         # 页面本身没有直接 PDF 时，再把提取到的 DOI 交给 DOI 解析链继续追。
         doi = metadata.get("doi") or extract_doi(final_url)
         if doi:
