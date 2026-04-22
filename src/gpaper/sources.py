@@ -49,6 +49,27 @@ def _pick_best_link(
     return best_match
 
 
+def _candidate_years_for_venue(*, year: str, venue_code: str) -> list[str]:
+    normalized_year = year.strip()
+    if not normalized_year:
+        return []
+    if not re.fullmatch(r"\d{4}", normalized_year):
+        return [normalized_year]
+
+    base_year = int(normalized_year)
+    candidates: list[str] = []
+    for offset in (0, 1, -1):
+        candidate = base_year + offset
+        if candidate < 1990 or candidate > 2100:
+            continue
+        if venue_code == "ECCV" and candidate % 2 != 0:
+            continue
+        if venue_code == "ICCV" and candidate % 2 == 0:
+            continue
+        candidates.append(str(candidate))
+    return unique_keep_order(candidates)
+
+
 class ArxivResolutionMixin:
     def resolve_arxiv_record(
         self,
@@ -187,6 +208,8 @@ class ArxivResolutionMixin:
                 year=year,
                 venue_code=venue_code,
             )
+        if source_family == "ecva":
+            return self.resolve_eccv_official_pdf(title=title, year=year)
         if source_family == "neurips":
             return self.resolve_neurips_official_pdf(title=title, year=year)
         if venue_code == "ACMMM":
@@ -215,36 +238,49 @@ class ArxivResolutionMixin:
         year: str,
         venue_code: str,
     ) -> Resolution | None:
-        index_url = f"https://openaccess.thecvf.com/{venue_code}{year}"
-        try:
-            response = self.request(
-                "GET",
-                index_url,
-                accept="text/html,application/xhtml+xml,*/*;q=0.8",
-            )
-            tree = html.fromstring(response.text)
-        except Exception:
-            return None
-
-        pages = [index_url]
-        for href in tree.xpath("//a[contains(@href, 'day=')]/@href"):
-            pages.append(urljoin(index_url, href))
-
         best_match: tuple[float, str] | None = None
-        # CVF 年会目录常按 day 分页，这里逐页扫描并保留相似度最高的候选。
-        for page_url in unique_keep_order(pages):
+        matched_year = year
+        for candidate_year in _candidate_years_for_venue(
+            year=year,
+            venue_code=venue_code,
+        ):
+            index_url = f"https://openaccess.thecvf.com/{venue_code}{candidate_year}"
             try:
-                page_response = self.request(
+                response = self.request(
                     "GET",
-                    page_url,
+                    index_url,
                     accept="text/html,application/xhtml+xml,*/*;q=0.8",
                 )
-                page_tree = html.fromstring(page_response.text)
+                tree = html.fromstring(response.text)
             except Exception:
                 continue
-            page_match = _pick_best_link(page_tree, base_url=page_url, title=title)
-            if page_match and (best_match is None or page_match[0] > best_match[0]):
-                best_match = page_match
+
+            pages = [index_url]
+            for href in tree.xpath("//a[contains(@href, 'day=')]/@href"):
+                pages.append(urljoin(index_url, href))
+
+            for page_url in unique_keep_order(pages):
+                try:
+                    page_response = self.request(
+                        "GET",
+                        page_url,
+                        accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                    )
+                    page_tree = html.fromstring(page_response.text)
+                except Exception:
+                    continue
+                page_match = _pick_best_link(
+                    page_tree,
+                    base_url=page_url,
+                    title=title,
+                )
+                if page_match and (
+                    best_match is None or page_match[0] > best_match[0]
+                ):
+                    best_match = page_match
+                    matched_year = candidate_year
+                if best_match and best_match[0] >= 0.97:
+                    break
             if best_match and best_match[0] >= 0.97:
                 break
 
@@ -286,9 +322,122 @@ class ArxivResolutionMixin:
             pdf_url=pdf_url,
             landing_url=landing_url,
             title=title,
-            year=year,
+            year=matched_year,
             venue=venue_code,
             source="cvf_openaccess",
+        )
+
+    def resolve_eccv_official_pdf(
+        self,
+        *,
+        title: str,
+        year: str,
+    ) -> Resolution | None:
+        papers_url = "https://www.ecva.net/papers.php"
+        try:
+            response = self.request(
+                "GET",
+                papers_url,
+                accept="text/html,application/xhtml+xml,*/*;q=0.8",
+            )
+            tree = html.fromstring(response.text)
+        except Exception:
+            return None
+
+        target_title = normalize_title(title)
+        candidate_years = set(_candidate_years_for_venue(year=year, venue_code="ECCV"))
+        best_match: tuple[float, str, str, str] | None = None
+        anchor_nodes = tree.xpath("//a[@href]")
+        for index, node in enumerate(anchor_nodes):
+            href = (node.get("href") or "").strip()
+            text_value = " ".join(node.xpath(".//text()")).strip()
+            href_lower = href.lower()
+            if (
+                not href
+                or not text_value
+                or "papers/eccv_" not in href_lower
+                or "_paper.php" not in href_lower
+            ):
+                continue
+
+            score = title_similarity(target_title, normalize_title(text_value))
+            if score < 0.92:
+                continue
+
+            landing_url = href if href.startswith("http") else urljoin(papers_url, href)
+            landing_year_match = re.search(r"eccv_(\d{4})", landing_url, re.I)
+            landing_year = landing_year_match.group(1) if landing_year_match else ""
+            direct_pdf_url = ""
+            for nearby_node in anchor_nodes[index + 1 : index + 6]:
+                nearby_href = (nearby_node.get("href") or "").strip()
+                nearby_text = " ".join(nearby_node.xpath(".//text()")).strip().lower()
+                if not nearby_href:
+                    continue
+                if nearby_text == "pdf" or nearby_href.lower().endswith(".pdf"):
+                    direct_pdf_url = (
+                        nearby_href
+                        if nearby_href.startswith("http")
+                        else urljoin(papers_url, nearby_href)
+                    )
+                    break
+            if candidate_years and landing_year in candidate_years:
+                score += 0.03
+            elif candidate_years and landing_year:
+                score -= 0.01
+            if direct_pdf_url:
+                score += 0.02
+
+            if best_match is None or score > best_match[0]:
+                best_match = (score, landing_url, landing_year, direct_pdf_url)
+            if score >= 0.99:
+                break
+
+        if not best_match:
+            return None
+
+        landing_url = best_match[1]
+        matched_year = best_match[2] or year
+        direct_pdf_url = best_match[3]
+        if direct_pdf_url:
+            return Resolution(
+                status="resolved",
+                method="official_eccv",
+                pdf_url=direct_pdf_url,
+                landing_url=landing_url,
+                title=title,
+                year=matched_year,
+                venue="ECCV",
+                source="ecva",
+            )
+
+        try:
+            paper_response = self.request(
+                "GET",
+                landing_url,
+                accept="text/html,application/xhtml+xml,*/*;q=0.8",
+            )
+            paper_meta = extract_html_metadata(
+                base_url=str(paper_response.url),
+                text=paper_response.text,
+            )
+            downloadable = self.pick_first_downloadable_pdf_candidate(
+                paper_meta.get("pdf_candidates", []),
+            )
+        except Exception:
+            downloadable = None
+
+        if not downloadable:
+            return None
+
+        return Resolution(
+            status="resolved",
+            method="official_eccv",
+            pdf_url=downloadable[0],
+            landing_url=landing_url,
+            title=title,
+            year=matched_year,
+            venue="ECCV",
+            source="ecva",
         )
 
     def resolve_neurips_official_pdf(
@@ -431,17 +580,22 @@ class VenueResolutionMixin:
             tree,
             base_url=search_url,
             title=title,
-            allow_link=lambda href, _: bool(re.match(r"^/v\d+/\w+\.html$", href)),
+            allow_link=lambda href, _: bool(
+                re.match(
+                    r"^/?v\d+/[^/]+\.html$",
+                    urlparse(href).path or href,
+                )
+            ),
         )
         if not best_match:
             return None
 
         landing_url = best_match[1]
         parsed_path = urlparse(landing_url).path
-        match = re.match(r"^(/v\d+/)(\w+)\.html$", parsed_path)
+        match = re.match(r"^/?(v\d+/)([^/]+)\.html$", parsed_path)
         if match:
             pdf_url = (
-                f"https://proceedings.mlr.press{match.group(1)}"
+                f"https://proceedings.mlr.press/{match.group(1)}"
                 f"{match.group(2)}/{match.group(2)}.pdf"
             )
         else:
@@ -520,38 +674,41 @@ class VenueResolutionMixin:
         title: str,
         year: str,
     ) -> Resolution | None:
-        if not year:
+        candidate_years = _candidate_years_for_venue(year=year, venue_code="IJCAI")
+        if not candidate_years:
             return None
-        index_url = f"https://www.ijcai.org/proceedings/{year}/"
-        try:
-            response = self.request(
-                "GET",
-                index_url,
-                accept="text/html,application/xhtml+xml,*/*;q=0.8",
+        for candidate_year in candidate_years:
+            index_url = f"https://www.ijcai.org/proceedings/{candidate_year}/"
+            try:
+                response = self.request(
+                    "GET",
+                    index_url,
+                    accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                )
+                tree = html.fromstring(response.text)
+            except Exception:
+                continue
+
+            best_match = _pick_best_link(
+                tree,
+                base_url=index_url,
+                title=title,
+                allow_link=lambda href, _: href.endswith(".pdf"),
             )
-            tree = html.fromstring(response.text)
-        except Exception:
-            return None
+            if not best_match:
+                continue
 
-        best_match = _pick_best_link(
-            tree,
-            base_url=index_url,
-            title=title,
-            allow_link=lambda href, _: href.endswith(".pdf"),
-        )
-        if not best_match:
-            return None
-
-        return Resolution(
-            status="resolved",
-            method="official_ijcai",
-            pdf_url=best_match[1],
-            landing_url=index_url,
-            title=title,
-            year=year,
-            venue="IJCAI",
-            source="ijcai",
-        )
+            return Resolution(
+                status="resolved",
+                method="official_ijcai",
+                pdf_url=best_match[1],
+                landing_url=index_url,
+                title=title,
+                year=candidate_year,
+                venue="IJCAI",
+                source="ijcai",
+            )
+        return None
 
 
 __all__ = ["ArxivResolutionMixin", "VenueResolutionMixin"]

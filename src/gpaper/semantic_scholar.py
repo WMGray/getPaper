@@ -131,6 +131,24 @@ class SemanticScholarResolutionMixin:
             )
         ]
 
+        official = self.resolve_official_venue_pdf(
+            title=title,
+            year=year,
+            venue=venue,
+        )
+        if official:
+            official.method = f"{method}_official->{official.method}"
+            official.doi = official.doi or doi
+            official.probe_trace = [
+                *trace,
+                f"{method}_official_channel -> hit",
+                *official.probe_trace,
+            ]
+            return official
+
+        if title and venue:
+            trace.append(f"{method}_official_channel -> miss")
+
         candidate_urls = unique_keep_order(
             [
                 open_pdf_url,

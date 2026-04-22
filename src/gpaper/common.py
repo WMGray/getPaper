@@ -75,14 +75,17 @@ VENUE_ALIASES: dict[str, tuple[str, ...]] = {
         "emnlp",
         "empirical methods in natural language processing",
         "findings of emnlp",
+        "findings of the association for computational linguistics emnlp",
     ),
     "NAACL": (
         "naacl",
         "north american chapter of the association for computational linguistics",
+        "findings of the association for computational linguistics naacl",
     ),
     "EACL": (
         "eacl",
         "european chapter of the association for computational linguistics",
+        "findings of the association for computational linguistics eacl",
     ),
     "COLING": (
         "coling",
@@ -103,6 +106,7 @@ VENUE_ALIASES: dict[str, tuple[str, ...]] = {
     "ACMMM": (
         "acmmm",
         "acm multimedia",
+        "acm international conference on multimedia",
     ),
     "ICML": (
         "icml",
@@ -139,7 +143,7 @@ VENUE_ALIASES: dict[str, tuple[str, ...]] = {
 VENUE_SOURCE_FAMILIES = {
     "CVPR": "cvf",
     "ICCV": "cvf",
-    "ECCV": "cvf",
+    "ECCV": "ecva",
     "WACV": "cvf",
     "NeurIPS": "neurips",
     "ACL": "acl",
@@ -337,12 +341,27 @@ def normalize_venue_text(text: str) -> str:
     return normalized
 
 
+def _venue_alias_matches(normalized: str, alias: str) -> bool:
+    if not normalized or not alias:
+        return False
+    if " " not in alias:
+        return alias in normalized.split()
+    return alias in normalized
+
+
 def normalize_venue_hint(text: str) -> str:
     normalized = normalize_venue_text(text)
+    best_code = ""
+    best_alias_length = -1
     for code, aliases in VENUE_ALIASES.items():
-        if any(alias in normalized for alias in aliases):
-            return code
-    return ""
+        for alias in aliases:
+            if not _venue_alias_matches(normalized, alias):
+                continue
+            alias_length = len(alias)
+            if alias_length > best_alias_length:
+                best_code = code
+                best_alias_length = alias_length
+    return best_code
 
 
 def venue_code_to_source_family(code: str) -> str:
@@ -352,12 +371,33 @@ def venue_code_to_source_family(code: str) -> str:
 def infer_venue_hint_from_doi(doi: str) -> str:
     """从 DOI 字符串里补会议 hint，兜底官方渠道匹配。"""
     lowered = normalize_doi_url(doi).lower()
-    if "wacv" in lowered:
-        return "WACV"
-    if "cvpr" in lowered:
-        return "CVPR"
-    if "iccv" in lowered:
-        return "ICCV"
+    venue_tokens = (
+        ("wacv", "WACV"),
+        ("cvpr", "CVPR"),
+        ("iccv", "ICCV"),
+        ("eccv", "ECCV"),
+        ("neurips", "NeurIPS"),
+        ("nips", "NeurIPS"),
+        ("emnlp", "EMNLP"),
+        ("naacl", "NAACL"),
+        ("eacl", "EACL"),
+        ("tacl", "TACL"),
+        ("acl", "ACL"),
+        ("coling", "COLING"),
+        ("iclr", "ICLR"),
+        ("tmlr", "TMLR"),
+        ("icml", "ICML"),
+        ("aistats", "AISTATS"),
+        ("corl", "CoRL"),
+        ("uai", "UAI"),
+        ("colt", "COLT"),
+        ("aaai", "AAAI"),
+        ("ijcai", "IJCAI"),
+        ("acmmm", "ACMMM"),
+    )
+    for token, venue_code in venue_tokens:
+        if token in lowered:
+            return venue_code
     return ""
 
 
